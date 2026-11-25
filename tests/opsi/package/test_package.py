@@ -355,6 +355,38 @@ def test_extract_package_localboot(new_product_id: str | None) -> None:
 
 
 @pytest.mark.linux
+def test_extract_package_with_signature_file(tmp_path: Path) -> None:
+	# OTW16 package signing writes OPSI_SIGNATURE.json as the first member of the outer
+	# archive. extract_package_archive must skip it instead of treating it as an
+	# <OPSI|CLIENT_DATA|SERVER_DATA> archive to extract (it is plain JSON, not a tar/zstd
+	# archive, so attempting to extract it would fail).
+	import io
+	import json
+	import tarfile
+
+	signed_archive = tmp_path / "tar_zstd_packaged_signed_42.0-1337.opsi"
+	with tarfile.open(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", "r") as src, tarfile.open(signed_archive, "w") as dst:
+		signature_bytes = json.dumps({"data": {}, "signatures": []}).encode("utf-8")
+		signature_info = tarfile.TarInfo(name="OPSI_SIGNATURE.json")
+		signature_info.size = len(signature_bytes)
+		dst.addfile(signature_info, fileobj=io.BytesIO(signature_bytes))
+		for member in src.getmembers():
+			fileobj = src.extractfile(member) if member.isfile() else None
+			dst.addfile(member, fileobj=fileobj)
+
+	test_package = OpsiPackage()
+	test_package.extract_package_archive(signed_archive, tmp_path / "extracted")
+	assert test_package.product.id == "localboot_new"
+	contents = list((tmp_path / "extracted").rglob("*"))
+	for _file in (
+		tmp_path / "extracted" / "OPSI" / "control.toml",
+		tmp_path / "extracted" / "CLIENT_DATA" / "control.toml",
+	):
+		assert _file in contents
+	assert not (tmp_path / "extracted" / "OPSI_SIGNATURE.json").exists()
+
+
+@pytest.mark.linux
 def test_extract_package_memtest() -> None:
 	with TempDir() as temp_dir:
 		test_package = OpsiPackage()
