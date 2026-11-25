@@ -126,6 +126,8 @@ class OpsiPackage:
 			# BOOT has no custom variants and is extracted to its own directory.
 			# If data is extracted into the same folder custom archive has precedence.
 			for archive in sorted(temp_dir.iterdir(), key=lambda a: len(a.name.split("."))):
+				if archive.name == "OPSI_SIGNATURE.json":  # OTW16 signature file, not an archive to extract
+					continue
 				folder_name = archive.name
 				if custom_separated:
 					while folder_name.endswith((".zstd", ".gz", ".bz2", ".cpio", ".tar")):
