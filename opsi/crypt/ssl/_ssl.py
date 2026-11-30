@@ -237,8 +237,8 @@ def create_server_cert(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
-	ip_addresses: set | None = None,
-	hostnames: set | None = None,
+	ip_addresses: set,
+	hostnames: set,
 	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
 	ca_cert: x509.Certificate,
 	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
@@ -253,8 +253,8 @@ def create_server_cert(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
-	ip_addresses: set | None = None,
-	hostnames: set | None = None,
+	ip_addresses: set,
+	hostnames: set,
 	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
 	ca_cert: x509.Certificate,
 	public_key: rsa.RSAPublicKey | EllipticCurvePublicKey,
@@ -268,8 +268,8 @@ def create_server_cert(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
-	ip_addresses: set | None = None,
-	hostnames: set | None = None,
+	ip_addresses: set,
+	hostnames: set,
 	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
 	ca_cert: x509.Certificate,
 	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
@@ -296,10 +296,6 @@ def create_server_cert(
 			returned_key = key
 		public_key = key.public_key()
 
-	if hostnames is None:
-		hostnames = set()
-	if ip_addresses is None:
-		ip_addresses = set()
 	hostnames.add(cn_attr[0].value)
 	alt_names = [x509.DNSName(hn) for hn in hostnames] + [x509.IPAddress(ip_address(ip)) for ip in ip_addresses]
 
@@ -342,8 +338,8 @@ def create_server_cert(
 def create_server_cert_signing_request(
 	*,
 	subject: x509.Name | dict[str, str],
-	ip_addresses: set | None = None,
-	hostnames: set | None = None,
+	ip_addresses: set,
+	hostnames: set,
 	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
 ) -> tuple[x509.CertificateSigningRequest, rsa.RSAPrivateKey | EllipticCurvePrivateKey]:
@@ -358,10 +354,6 @@ def create_server_cert_signing_request(
 		logger.info("Creating server key pair")
 		key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
 
-	if hostnames is None:
-		hostnames = set()
-	if ip_addresses is None:
-		ip_addresses = set()
 	hostnames.add(cn_attr[0].value)
 	alt_names = [x509.DNSName(hn) for hn in hostnames] + [x509.IPAddress(ip_address(ip)) for ip in ip_addresses]
 
