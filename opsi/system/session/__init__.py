@@ -23,6 +23,16 @@ elif is_windows():
 else:
 	raise OperatingSystemUnsupportedError(f"{get_system()} not supported")
 
+if is_windows():
+	from ._windows import lock_session, logoff_session
+else:
+
+	def logoff_session(session_id: str | int | None = None, *, username: str | None = None) -> None:
+		raise OperatingSystemUnsupportedError(f"Logging off sessions is not supported on {get_system()}")
+
+	def lock_session(session_id: str | int | None = None, *, username: str | None = None) -> None:
+		raise OperatingSystemUnsupportedError(f"Locking sessions is not supported on {get_system()}")
+
 
 def get_console_session() -> DisplaySession | None:
 	for session in get_display_sessions(one_session_per_user=False):
@@ -39,4 +49,6 @@ __all__ = [
 	"WindowsDisplaySessionState",
 	"get_console_session",
 	"get_display_sessions",
+	"lock_session",
+	"logoff_session",
 ]

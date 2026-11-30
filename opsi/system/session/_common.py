@@ -187,3 +187,29 @@ class DisplaySession:
 	windows_protocol: WindowsDisplaySessionProtocol | None = None
 	linux_session_type: LinuxDisplaySessionType | None = None
 	linux_session_class: LinuxDisplaySessionClass | None = None
+
+
+def resolve_session_id(sessions: list[DisplaySession], session_id: str | int | None = None, username: str | None = None) -> str | None:
+	"""
+	Resolve the id of the session to act on.
+
+	An explicit `session_id` is used as is.
+	Otherwise the session of `username` is used (a domain prefix is ignored, active sessions are preferred),
+	or the current console session if no username is given.
+	Raises a ValueError if no session of `username` exists.
+	Returns None if there is no console session.
+	"""
+	if session_id is not None:
+		return str(session_id)
+
+	if username:
+		username = username.split("\\")[-1].lower()
+		user_sessions = [session for session in sessions if session.user and session.user.lower() == username]
+		if not user_sessions:
+			raise ValueError(f"Session of user {username!r} not found")
+		return min(user_sessions, key=lambda s: (s.windows_state != WindowsDisplaySessionState.ACTIVE, int(s.id))).id
+
+	for session in sessions:
+		if session.is_current_console_session:
+			return session.id
+	return None
