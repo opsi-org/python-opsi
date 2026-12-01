@@ -2384,7 +2384,7 @@ class Messagebus(Thread):
 				raise cls(str(self._connect_exception)) from self._connect_exception
 
 	def disconnect(self, wait: bool = True) -> None:
-		logger.info("Messagebus.disconnect (id=%r)\n%s", self.id, "".join(traceback.format_stack()))
+		logger.trace("Messagebus.disconnect (id=%r)\n%s", self.id, "".join(traceback.format_stack()))
 		if not self._connected:
 			return
 
