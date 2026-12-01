@@ -1250,6 +1250,12 @@ def test_product_icon_serialize_deserialize() -> None:
 	),
 )
 def test_product_icon_invalid_values(kwargs: dict[str, Any]) -> None:
-	args = {"productId": "product1", "productVersion": "1.0", "packageVersion": "1", "variant": "default", "mediaType": "image/png"}
+	args: dict[str, Any] = {
+		"productId": "product1",
+		"productVersion": "1.0",
+		"packageVersion": "1",
+		"variant": "default",
+		"mediaType": "image/png",
+	}
 	with pytest.raises(ValueError):
 		ProductIcon(**(args | kwargs))
