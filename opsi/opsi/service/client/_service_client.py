@@ -161,6 +161,8 @@ kGOsCMSImzajpmtonx3ccPgSOyEWyoEaGij6u80QtFkj9g==
 
 logger = get_logger("opsi")
 
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
+
 
 def websocket_dump(title: str, message: str) -> None:
 	if not logger.isEnabledFor(TRACE):
@@ -1829,8 +1831,11 @@ class ServiceClient:
 		destination: str | Path,
 		*,
 		preserve_source_dir: bool = True,
-		progress_callback: Callable | None = None,
+		progress_callback: Callable[[int, int], None] | None = None,
 		mode: int | None = None,
+		chunk_size: int = DOWNLOAD_CHUNK_SIZE,
+		continue_event: Event | None = None,
+		throttle: Callable[[int], int] | None = None,
 	) -> None:
 		"""Download a WebDAV file or directory to a local directory.
 
@@ -1841,6 +1846,10 @@ class ServiceClient:
 		Directory downloads retain the source directory name unless
 		``preserve_source_dir`` is False. ``progress_callback`` receives the
 		downloaded byte count and total size for each file.
+
+		Files are stored exactly as the server sends them (see :meth:`download_file`).
+		``chunk_size``, ``continue_event`` and ``throttle`` are applied to each file
+		and have the same meaning as in :meth:`download_file`.
 
 		``mode`` optionally sets the permission bits of each downloaded file
 		after writing (for example, ``0o755``). It does not affect directories.
@@ -1859,24 +1868,102 @@ class ServiceClient:
 			(destination / current.name).mkdir(exist_ok=True)
 			logger.debug("Recursing to subpaths %s of %s", [content.name for content in contents], source)
 			for content in contents[1:]:
-				self.download(content.path, dest_dir, preserve_source_dir=True, progress_callback=progress_callback, mode=mode)
+				self.download(
+					content.path,
+					dest_dir,
+					preserve_source_dir=True,
+					progress_callback=progress_callback,
+					mode=mode,
+					chunk_size=chunk_size,
+					continue_event=continue_event,
+					throttle=throttle,
+				)
 		else:
-			logger.info("Downloading '%s' to '%s' (size: %d)", current.path, destination / current.name, current.size)
-			self.assert_connected()
-			response = self._request(
-				method="GET",
-				path=current.path,
-				read_timeout=24 * 3600,  # 24 hours
+			self.download_file(
+				current.path,
+				destination / current.name,
+				chunk_size=chunk_size,
+				progress_callback=progress_callback,
+				continue_event=continue_event,
+				throttle=throttle,
 			)
-			with (destination / current.name).open("wb") as dest_file:
-				position = 0
-				for chunk in response.iter_content(chunk_size=8192):
-					num_bytes = dest_file.write(chunk)
-					position += num_bytes
-					if progress_callback:
-						progress_callback(position, current.size)
 			if mode is not None:
 				(destination / current.name).chmod(mode)
+
+	def download_file(
+		self,
+		source: str | Path,
+		destination: str | Path,
+		*,
+		start_byte: int | None = None,
+		end_byte: int | None = None,
+		chunk_size: int = DOWNLOAD_CHUNK_SIZE,
+		progress_callback: Callable[[int, int], None] | None = None,
+		continue_event: Event | None = None,
+		throttle: Callable[[int], int] | None = None,
+	) -> None:
+		"""Download a single WebDAV file (or a part of it) to the local file ``destination``.
+
+		Unlike :meth:`download` the remote file is not looked up first and an existing
+		``destination`` file is overwritten. The data is stored exactly as the server sends it
+		(no content encoding is requested and none is decoded), :meth:`download` does the same.
+
+		``start_byte`` and ``end_byte`` select the first and the last (inclusive) byte to download.
+		If a range is requested, but the server ignores it, an :class:`OpsiServiceError` is raised.
+		Raises an :class:`OpsiServiceError` if less data than announced was received.
+
+		``progress_callback`` receives the downloaded byte count and the total size (0 if unknown)
+		after each chunk.
+
+		If ``continue_event`` is given, the transfer waits while the event is not set.
+
+		``throttle`` is called after each chunk with the number of received bytes.
+		It can block to limit the transfer speed and returns the size of the next chunk.
+		"""
+		source = source.as_posix() if isinstance(source, Path) else source
+		if start_byte is not None and start_byte < 0:
+			raise ValueError("start_byte must not be negative")
+		if end_byte is not None and end_byte < (start_byte or 0):
+			raise ValueError("end_byte must not be less than start_byte")
+
+		# The range is not defined for encoded content
+		headers = {"Accept-Encoding": "identity"}
+		if start_byte is not None or end_byte is not None:
+			headers["Range"] = f"bytes={start_byte or 0}-{'' if end_byte is None else end_byte}"
+
+		self.assert_connected()
+		response = self._request(method="GET", path=source, headers=headers, read_timeout=24 * 3600)  # 24 hours
+		try:
+			if "Range" in headers and response.status_code != 206 and (start_byte or 0) > 0:
+				raise OpsiServiceError(f"Server does not support range requests (status {response.status_code})")
+
+			total = int(response.headers.get("content-length") or 0)
+			if "Range" in headers and response.status_code != 206 and end_byte is not None:
+				# Complete file sent, only the beginning was requested
+				total = min(total, end_byte + 1) if total else end_byte + 1
+			logger.info("Downloading '%s' to '%s' (size: %d)", source, destination, total)
+
+			position = 0
+			read_size = chunk_size
+			with Path(destination).open("wb") as dest_file:
+				while not total or position < total:
+					if continue_event is not None:
+						while not continue_event.wait(0.5):
+							logger.debug("Download paused")
+					to_read = read_size if not total else min(read_size, total - position)
+					data = response.raw.read(to_read, decode_content=False)
+					if not data:
+						break
+					dest_file.write(data)
+					position += len(data)
+					if progress_callback:
+						progress_callback(position, total)
+					if throttle:
+						read_size = max(1, throttle(len(data)))
+			if total and position < total:
+				raise OpsiServiceError(f"Incomplete download of '{source}': received {position} of {total} bytes")
+		finally:
+			response.close()
 
 	def get_files_by_extension(self, path: str, extension: str, /) -> list[str]:
 		"""
