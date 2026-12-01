@@ -11,7 +11,9 @@ As an example this contains classes for hosts, products, configurations.
 
 from __future__ import annotations
 
+import re
 import secrets
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -2206,6 +2208,150 @@ class ProductDependency(Relationship):
 
 
 Relationship.sub_classes["ProductDependency"] = ProductDependency
+
+
+_PRODUCT_ICON_VARIANT_REGEX = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_MEDIA_TYPE_REGEX = re.compile(r"^[a-z]{1,32}/[a-z0-9][a-z0-9.+-]{0,63}$")
+
+
+def _to_non_negative_int(name: str, value: Any) -> int:
+	value = to_int(value)
+	if value < 0:
+		raise ValueError(f"Bad {name}: '{value}'")
+	return value
+
+
+class ProductIcon(Relationship):
+	"""
+	Icon of a product.
+
+	Identified by product, `variant` and `mediaType`.
+	`data` holds the Base64 encoded image.
+	"""
+
+	sub_classes: dict[str, type] = {}  # noqa: RUF012
+	backend_method_prefix = "productIcon"
+
+	def __init__(
+		self,
+		productId: str,
+		productVersion: str,
+		packageVersion: str,
+		variant: str,
+		mediaType: str,
+		width: int | None = None,
+		height: int | None = None,
+		size: int | None = None,
+		hash: str | None = None,
+		data: str | bytes | None = None,
+	):
+		self.width: int | None = None
+		self.height: int | None = None
+		self.size: int | None = None
+		self.hash: str | None = None
+		self.data: str | None = None
+
+		self.setProductId(productId)
+		self.setProductVersion(productVersion)
+		self.setPackageVersion(packageVersion)
+		self.setVariant(variant)
+		self.setMediaType(mediaType)
+
+		if width is not None:
+			self.setWidth(width)
+		if height is not None:
+			self.setHeight(height)
+		if size is not None:
+			self.setSize(size)
+		if hash is not None:
+			self.setHash(hash)
+		if data is not None:
+			self.setData(data)
+
+	def setDefaults(self) -> None:
+		Relationship.setDefaults(self)
+
+	def getProductId(self) -> str:
+		return self.productId
+
+	def setProductId(self, productId: str) -> None:
+		self.productId = to_product_id(productId)
+
+	def getProductVersion(self) -> str:
+		return self.productVersion
+
+	def setProductVersion(self, productVersion: str) -> None:
+		self.productVersion = to_product_version(productVersion)
+
+	def getPackageVersion(self) -> str:
+		return self.packageVersion
+
+	def setPackageVersion(self, packageVersion: str) -> None:
+		self.packageVersion = to_package_version(packageVersion)
+
+	def getVariant(self) -> str:
+		return self.variant
+
+	def setVariant(self, variant: str) -> None:
+		variant = to_string_lower(variant)
+		if not _PRODUCT_ICON_VARIANT_REGEX.search(variant):
+			raise ValueError(f"Bad product icon variant: '{variant}'")
+		self.variant = variant
+
+	def getMediaType(self) -> str:
+		return self.mediaType
+
+	def setMediaType(self, mediaType: str) -> None:
+		mediaType = to_string_lower(mediaType)
+		if not _MEDIA_TYPE_REGEX.search(mediaType):
+			raise ValueError(f"Bad media type: '{mediaType}'")
+		self.mediaType = mediaType
+
+	def getWidth(self) -> int | None:
+		return self.width
+
+	def setWidth(self, width: int) -> None:
+		self.width = _to_non_negative_int("width", width)
+
+	def getHeight(self) -> int | None:
+		return self.height
+
+	def setHeight(self, height: int) -> None:
+		self.height = _to_non_negative_int("height", height)
+
+	def getSize(self) -> int | None:
+		return self.size
+
+	def setSize(self, size: int) -> None:
+		self.size = _to_non_negative_int("size", size)
+
+	def getHash(self) -> str | None:
+		return self.hash
+
+	def setHash(self, hash: str) -> None:
+		self.hash = to_string_lower(hash)
+
+	def getData(self) -> str | None:
+		return self.data
+
+	def setData(self, data: str | bytes) -> None:
+		"""
+		Set the image data. Raw bytes are Base64 encoded.
+		"""
+		if isinstance(data, (bytes, bytearray, memoryview)):
+			data = b64encode(data).decode("ascii")
+		self.data = to_string(data)
+
+	def getRawData(self) -> bytes | None:
+		"""
+		Get the decoded image data.
+		"""
+		if self.data is None:
+			return None
+		return b64decode(self.data, validate=True)
+
+
+Relationship.sub_classes["ProductIcon"] = ProductIcon
 
 
 class ProductOnDepot(Relationship):
