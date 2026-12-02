@@ -7,12 +7,13 @@ import re
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
-from typing import cast
+from typing import cast, overload
 from warnings import deprecated
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
 from cryptography.x509 import CertificateBuilder, CertificateSigningRequestBuilder
 
 from opsi.logging import get_logger
@@ -20,6 +21,20 @@ from opsi.logging import get_logger
 PRIVATE_KEY_CIPHER = "DES3"
 CA_KEY_BITS = 4096
 SERVER_KEY_BITS = 4096
+
+# OTW16 package signing (opsi.opsi.package.signing) uses a dedicated EC P-256 CA hierarchy,
+# independent of the RSA TLS CA above - see create_ca()/create_server_cert()'s path_length/
+# extended_key_usage/public_key parameters, added for that use case. Only this exact
+# algorithm/curve is accepted anywhere package signing is involved (OTW16 whitepaper 1.1).
+REQUIRED_CURVE = ec.SECP256R1
+SIGNATURE_HASH_ALGORITHM = hashes.SHA256
+
+# uib's OID arc for package-signing purposes is not assigned yet (whitepaper "Offene Punkte").
+# Using a placeholder private-enterprise-number-style arc under a clearly marked TODO branch so
+# this is never mistaken for an officially registered value.
+OID_ARC_PLACEHOLDER = "1.3.6.1.4.1.99999.1"  # TODO: replace with uib's real assigned OID arc
+EKU_OPSI_PACKAGE = x509.ObjectIdentifier(f"{OID_ARC_PLACEHOLDER}.1")
+EKU_OPSI_REPOSITORY_METADATA = x509.ObjectIdentifier(f"{OID_ARC_PLACEHOLDER}.2")
 
 logger = get_logger("opsi")
 
@@ -80,12 +95,12 @@ def create_x509_name(subject: dict[str, str | None] | None = None) -> x509.Name:
 	return x509_name_from_dict(subj)
 
 
-def as_pem(cert_or_key: x509.Certificate | rsa.RSAPrivateKey, passphrase: str | None = None) -> str:
+def as_pem(cert_or_key: x509.Certificate | rsa.RSAPrivateKey | EllipticCurvePrivateKey, passphrase: str | None = None) -> str:
 	if isinstance(cert_or_key, x509.Certificate):
 		if passphrase:
 			raise ValueError("Passphrase not supported for certificates")
 		return cert_or_key.public_bytes(encoding=serialization.Encoding.PEM).decode("ascii")
-	if isinstance(cert_or_key, rsa.RSAPrivateKey):
+	if isinstance(cert_or_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey)):
 		return cert_or_key.private_bytes(
 			encoding=serialization.Encoding.PEM,
 			format=serialization.PrivateFormat.PKCS8,
@@ -96,15 +111,15 @@ def as_pem(cert_or_key: x509.Certificate | rsa.RSAPrivateKey, passphrase: str | 
 	raise TypeError(f"Invalid type: {cert_or_key}")
 
 
-def read_key_from_file(key_file: str | Path, passphrase: str | None = None) -> rsa.RSAPrivateKey:
+def read_key_from_file(key_file: str | Path, passphrase: str | None = None) -> rsa.RSAPrivateKey | EllipticCurvePrivateKey:
 	if not isinstance(key_file, Path):
 		key_file = Path(key_file)
 	try:
 		private_key = serialization.load_pem_private_key(
 			key_file.read_text(encoding="utf-8").encode("utf-8"), password=passphrase.encode("utf-8") if passphrase else None
 		)
-		if not isinstance(private_key, rsa.RSAPrivateKey):
-			raise TypeError(f"Not a RSA private key, but {private_key.__class__.__name__}")
+		if not isinstance(private_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey)):
+			raise TypeError(f"Not a RSA or EC private key, but {private_key.__class__.__name__}")
 		return private_key
 	except ValueError as err:
 		raise RuntimeError(f"Failed to load private key from '{key_file}': {err}") from err
@@ -137,12 +152,14 @@ def create_ca(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
-	key: rsa.RSAPrivateKey | None = None,
+	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
 	bits: int = CA_KEY_BITS,
 	permitted_domains: list[str] | set[str] | tuple[str] | None = None,
-	ca_key: rsa.RSAPrivateKey | None = None,
+	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
 	ca_cert: x509.Certificate | None = None,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
+	path_length: int = 0,
+	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
+) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -166,9 +183,15 @@ def create_ca(
 		not_valid_after=datetime.now(tz=UTC) + timedelta(days=valid_days),
 	)
 	builder = builder.add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-	builder = builder.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
-	# The CA must not issue intermediate CA certificates (pathlen=0)
-	builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+	# The authority key identifier must reference the *issuer's* key, not the new cert's own
+	# key - those only happen to be the same key when self-signed (ca_key defaults to key
+	# above), which is the only way this function has been called anywhere so far. Using
+	# ca_key.public_key() here keeps that case identical while making issuing an intermediate
+	# (ca_key/ca_cert explicitly given) correct too.
+	builder = builder.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+	# path_length=0 (the long-standing default here) means this CA must not issue intermediate
+	# CA certificates; a root that needs to issue exactly one tier of intermediates passes 1.
+	builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=path_length), critical=True)
 	builder = builder.add_extension(
 		x509.KeyUsage(
 			digital_signature=True,
@@ -183,6 +206,8 @@ def create_ca(
 		),
 		critical=True,
 	)
+	if extended_key_usage:
+		builder = builder.add_extension(x509.ExtendedKeyUsage(extended_key_usage), critical=False)
 	if permitted_domains:
 		# https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.10
 		# When the constraint begins with a period, it MAY be
@@ -207,17 +232,52 @@ def create_ca(
 	return (builder.sign(ca_key, hashes.SHA256()), key)
 
 
+@overload
 def create_server_cert(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
 	ip_addresses: set,
 	hostnames: set,
-	ca_key: rsa.RSAPrivateKey,
+	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
 	ca_cert: x509.Certificate,
-	key: rsa.RSAPrivateKey | None = None,
+	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
+	key_usage: x509.KeyUsage | None = None,
+	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
+) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey]: ...
+
+
+@overload
+def create_server_cert(
+	*,
+	subject: x509.Name | dict[str, str],
+	valid_days: int,
+	ip_addresses: set,
+	hostnames: set,
+	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
+	ca_cert: x509.Certificate,
+	public_key: rsa.RSAPublicKey | EllipticCurvePublicKey,
+	bits: int = SERVER_KEY_BITS,
+	key_usage: x509.KeyUsage | None = None,
+	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
+) -> tuple[x509.Certificate, None]: ...
+
+
+def create_server_cert(
+	*,
+	subject: x509.Name | dict[str, str],
+	valid_days: int,
+	ip_addresses: set,
+	hostnames: set,
+	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
+	ca_cert: x509.Certificate,
+	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	bits: int = SERVER_KEY_BITS,
+	public_key: rsa.RSAPublicKey | EllipticCurvePublicKey | None = None,
+	key_usage: x509.KeyUsage | None = None,
+	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
+) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey | None]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -225,9 +285,16 @@ def create_server_cert(
 	if not cn_attr or not cn_attr[0].value:
 		raise ValueError("commonName missing in subject")
 
-	if not key:
-		logger.info("Creating server key pair")
-		key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+	# public_key: the caller already has a public key (e.g. from a CSR) and the matching
+	# private key must never be seen here at all - build and return just the certificate.
+	# Otherwise, generate a keypair if the caller didn't supply one, and return it too.
+	returned_key = key
+	if public_key is None:
+		if not key:
+			logger.info("Creating server key pair")
+			key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+			returned_key = key
+		public_key = key.public_key()
 
 	hostnames.add(cn_attr[0].value)
 	alt_names = [x509.DNSName(hn) for hn in hostnames] + [x509.IPAddress(ip_address(ip)) for ip in ip_addresses]
@@ -235,16 +302,17 @@ def create_server_cert(
 	builder = CertificateBuilder(
 		issuer_name=ca_cert.subject,
 		subject_name=subject,
-		public_key=key.public_key(),
+		public_key=public_key,
 		serial_number=x509.random_serial_number(),
 		not_valid_before=datetime.now(tz=UTC),
 		not_valid_after=datetime.now(tz=UTC) + timedelta(days=valid_days),
 	)
-	builder = builder.add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+	builder = builder.add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
 	builder = builder.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
 	builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
 	builder = builder.add_extension(
-		x509.KeyUsage(
+		key_usage
+		or x509.KeyUsage(
 			digital_signature=True,
 			content_commitment=True,
 			key_encipherment=True,
@@ -258,11 +326,13 @@ def create_server_cert(
 		critical=True,
 	)
 	builder = builder.add_extension(
-		x509.ExtendedKeyUsage([x509.OID_SERVER_AUTH, x509.OID_CLIENT_AUTH, x509.OID_CODE_SIGNING, x509.OID_EMAIL_PROTECTION]),
+		x509.ExtendedKeyUsage(
+			extended_key_usage or [x509.OID_SERVER_AUTH, x509.OID_CLIENT_AUTH, x509.OID_CODE_SIGNING, x509.OID_EMAIL_PROTECTION]
+		),
 		critical=False,
 	)
 	builder = builder.add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
-	return (builder.sign(ca_key, hashes.SHA256()), key)
+	return (builder.sign(ca_key, hashes.SHA256()), returned_key)
 
 
 def create_server_cert_signing_request(
@@ -270,9 +340,9 @@ def create_server_cert_signing_request(
 	subject: x509.Name | dict[str, str],
 	ip_addresses: set,
 	hostnames: set,
-	key: rsa.RSAPrivateKey | None = None,
+	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
-) -> tuple[x509.CertificateSigningRequest, rsa.RSAPrivateKey]:
+) -> tuple[x509.CertificateSigningRequest, rsa.RSAPrivateKey | EllipticCurvePrivateKey]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -291,3 +361,26 @@ def create_server_cert_signing_request(
 	builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
 	builder = builder.add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
 	return (builder.sign(key, hashes.SHA256()), key)
+
+
+def generate_ec_keypair() -> EllipticCurvePrivateKey:
+	return ec.generate_private_key(REQUIRED_CURVE())
+
+
+def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
+	return cert.fingerprint(hashes.SHA256()).hex().lower()
+
+
+def format_signer_subject(cert: x509.Certificate) -> str:
+	"""
+	Human-readable identity of a signer certificate - rfc4514_string() alone renders
+	emailAddress as the bare dotted OID (RFC 4514 defines no short name for it), which makes
+	two signers who only differ by email look identical at a glance.
+	"""
+	return cert.subject.rfc4514_string(attr_name_overrides={x509.NameOID.EMAIL_ADDRESS: "E"})
+
+
+def require_ec_p256(cert: x509.Certificate, context: str) -> None:
+	public_key = cert.public_key()
+	if not isinstance(public_key, EllipticCurvePublicKey) or not isinstance(public_key.curve, REQUIRED_CURVE):
+		raise TypeError(f"{context}: only ECDSA with curve P-256 is accepted, got {type(public_key)}")
