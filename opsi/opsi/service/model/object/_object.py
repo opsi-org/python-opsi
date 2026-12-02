@@ -32,6 +32,9 @@ from opsi.opsi.service.model.type import (
 	to_audit_state,
 	to_bool,
 	to_bool_list,
+	to_cache_request,
+	to_cache_status,
+	to_cache_version,
 	to_config_id,
 	to_filename,
 	to_float,
@@ -2446,6 +2449,10 @@ class ProductOnClient(Relationship):
 		packageVersion: str | None = None,
 		modificationTime: str | None = None,
 		actionSequence: int | None = None,
+		cacheRequest: str | None = None,
+		cacheStatus: str | None = None,
+		cacheVersion: str | None = None,
+		cacheInfo: str | None = None,
 	):
 		self.targetConfiguration: str | None = None
 		self.installationStatus: str | None = None
@@ -2457,6 +2464,10 @@ class ProductOnClient(Relationship):
 		self.packageVersion: str | None = None
 		self.modificationTime: str | None = None
 		self.actionSequence: int | None = -1
+		self.cacheRequest: str | None = None
+		self.cacheStatus: str | None = None
+		self.cacheVersion: str | None = None
+		self.cacheInfo: str | None = None
 
 		self.setProductId(productId)
 		self.setProductType(productType)
@@ -2482,6 +2493,14 @@ class ProductOnClient(Relationship):
 			self.setModificationTime(modificationTime)
 		if actionSequence is not None:
 			self.setActionSequence(actionSequence)
+		if cacheRequest is not None:
+			self.setCacheRequest(cacheRequest)
+		if cacheStatus is not None:
+			self.setCacheStatus(cacheStatus)
+		if cacheVersion is not None:
+			self.setCacheVersion(cacheVersion)
+		if cacheInfo is not None:
+			self.setCacheInfo(cacheInfo)
 
 	def setDefaults(self) -> None:
 		Relationship.setDefaults(self)
@@ -2577,6 +2596,34 @@ class ProductOnClient(Relationship):
 
 	def setActionSequence(self, actionSequence: int) -> None:
 		self.actionSequence = to_int(actionSequence)
+
+	def getCacheRequest(self) -> str | None:
+		return self.cacheRequest
+
+	def setCacheRequest(self, cacheRequest: str) -> None:
+		self.cacheRequest = to_cache_request(cacheRequest)
+
+	def getCacheStatus(self) -> str | None:
+		return self.cacheStatus
+
+	def setCacheStatus(self, cacheStatus: str) -> None:
+		self.cacheStatus = to_cache_status(cacheStatus)
+
+	def getCacheVersion(self) -> str | None:
+		return self.cacheVersion
+
+	def setCacheVersion(self, cacheVersion: str) -> None:
+		self.cacheVersion = to_cache_version(cacheVersion)
+
+	def getCacheInfo(self) -> str | None:
+		return self.cacheInfo
+
+	def setCacheInfo(self, cacheInfo: str) -> None:
+		cacheInfo = to_string(cacheInfo)
+		if len(cacheInfo) > 255:
+			logger.warning("Data truncated for cacheInfo")
+			cacheInfo = cacheInfo[:255]
+		self.cacheInfo = cacheInfo
 
 	def __str__(self) -> str:
 		return (

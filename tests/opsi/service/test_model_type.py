@@ -25,6 +25,9 @@ from opsi.opsi.service.model.type import (
 	to_audit_state,
 	to_bool,
 	to_bool_list,
+	to_cache_request,
+	to_cache_status,
+	to_cache_version,
 	to_config_id,
 	to_dict,
 	to_dict_list,
@@ -657,6 +660,71 @@ def test_to_action_result(value: str | None, expected: str | None, exc: type[Exc
 			to_action_result(value)
 	else:
 		assert to_action_result(value) == expected
+
+
+@pytest.mark.parametrize(
+	"value, expected, exc",
+	(
+		("cache", "cache", None),
+		("none", "none", None),
+		("CACHE", "cache", None),
+		("", None, None),
+		("cached", None, ValueError),
+		("setup", None, ValueError),
+	),
+)
+def test_to_cache_request(value: str, expected: str | None, exc: type[Exception] | None) -> None:
+	if exc:
+		with pytest.raises(exc):
+			to_cache_request(value)
+	else:
+		assert to_cache_request(value) == expected
+
+
+@pytest.mark.parametrize(
+	"value, expected, exc",
+	(
+		("none", "none", None),
+		("caching", "caching", None),
+		("cached", "cached", None),
+		("failed", "failed", None),
+		("Cached", "cached", None),
+		("", None, None),
+		("cache", None, ValueError),
+		("successful", None, ValueError),
+	),
+)
+def test_to_cache_status(value: str, expected: str | None, exc: type[Exception] | None) -> None:
+	if exc:
+		with pytest.raises(exc):
+			to_cache_status(value)
+	else:
+		assert to_cache_status(value) == expected
+
+
+@pytest.mark.parametrize(
+	"value, expected, exc",
+	(
+		("1.0-1", "1.0-1", None),
+		("2024.09.1-3a", "2024.09.1-3a", None),
+		(f"{'a' * 32}-{'b' * 16}", f"{'a' * 32}-{'b' * 16}", None),
+		(None, None, None),
+		("", None, None),
+		("1.0", None, ValueError),
+		("1.0-1-2", None, ValueError),
+		("1_0-1", None, ValueError),
+		("-1", None, ValueError),
+		("1.0-", None, ValueError),
+		(f"{'a' * 33}-1", None, ValueError),
+		(f"1.0-{'b' * 17}", None, ValueError),
+	),
+)
+def test_to_cache_version(value: str | None, expected: str | None, exc: type[Exception] | None) -> None:
+	if exc:
+		with pytest.raises(exc):
+			to_cache_version(value)
+	else:
+		assert to_cache_version(value) == expected
 
 
 @pytest.mark.parametrize(

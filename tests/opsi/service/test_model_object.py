@@ -240,6 +240,10 @@ def test_object_classes() -> None:
 			"1",
 			"2021-01-01",
 			2,
+			"cache",
+			"cached",
+			"1.0-1",
+			"info",
 		),
 		ProductPropertyState("product1", "prop1", "client.dom.tld", ["x"]),
 		Group("group1", "desc", "notes", "parentgroup"),
@@ -428,6 +432,39 @@ CONFIG_SERVER1 = vars(
 		maxBandwidth=10000,
 	)
 )
+
+
+def test_product_on_client_cache_attributes() -> None:
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld")
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
+
+	poc = ProductOnClient(
+		"product1", "LocalbootProduct", "client.dom.tld", cacheRequest="cache", cacheStatus="cached", cacheVersion="1.0-1", cacheInfo="info"
+	)
+	assert (poc.getCacheRequest(), poc.getCacheStatus(), poc.getCacheVersion(), poc.getCacheInfo()) == ("cache", "cached", "1.0-1", "info")
+	assert ProductOnClient.from_dict(poc.to_dict()).to_dict() == poc.to_dict()
+
+	# Data of a server that does not know the attributes
+	old_data = {"productId": "product1", "productType": "LocalbootProduct", "clientId": "client.dom.tld", "actionRequest": "setup"}
+	poc = ProductOnClient.from_dict(old_data)
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
+
+	# The ident does not change
+	assert poc.getIdentAttributes() == ("productId", "productType", "clientId")
+
+
+@pytest.mark.parametrize("kwargs", ({"cacheRequest": "cached"}, {"cacheStatus": "cache"}, {"cacheVersion": "1.0"}))
+def test_product_on_client_cache_attributes_reject_invalid_values(kwargs: dict[str, Any]) -> None:
+	with pytest.raises(ValueError):
+		ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", **kwargs)
+
+
+def test_product_on_client_cache_info_is_truncated_but_can_be_emptied() -> None:
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheInfo="x" * 300)
+	assert poc.cacheInfo == "x" * 255
+	# An empty string is a value, not None. It overwrites the stored text when updating
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheInfo="")
+	assert poc.cacheInfo == ""
 
 
 def test_object_hash() -> None:
