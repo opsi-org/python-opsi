@@ -759,17 +759,12 @@ def test_client_certificate(tmp_path: Path, client_key_password: str) -> None:
 			verify=ServiceVerificationFlags.STRICT_CHECK,
 			ca_cert_file=ca_cert_file,
 		) as client:
-			if is_windows():
-				with pytest.raises(OpsiServiceConnectionError):
-					client.get("/")
-			else:
-				with pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err:
-					client.get("/")
-					# TODO: Why is this not always OpsiServiceClientCertificateError?
-					if isinstance(err.value, OpsiServiceClientCertificateError):
-						assert "certificate required" in str(err.value)
-					else:
-						assert "EOF occurred in violation of protocol" in str(err.value)
+			# TLS 1.3 verifies the client certificate after the handshake. Depending on timing and platform
+			# the client receives the alert of the server or only sees the closed connection.
+			with pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err:
+				client.get("/")
+			if isinstance(err.value, OpsiServiceClientCertificateError):
+				assert "certificate required" in str(err.value)
 
 		time.sleep(1)
 
@@ -784,11 +779,8 @@ def test_client_certificate(tmp_path: Path, client_key_password: str) -> None:
 			pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err,
 		):
 			client.get("/")
-			# TODO: Why is this not always OpsiServiceClientCertificateError?
-			if isinstance(err.value, OpsiServiceClientCertificateError):
-				assert "unknown ca" in str(err.value)
-			else:
-				assert "EOF occurred in violation of protocol" in str(err.value)
+		if isinstance(err.value, OpsiServiceClientCertificateError):
+			assert "unknown ca" in str(err.value)
 
 	time.sleep(1)
 
