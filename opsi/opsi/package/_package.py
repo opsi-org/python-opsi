@@ -350,8 +350,11 @@ class OpsiPackage:
 			icon_file = opsi_dir / PRODUCT_ICON_FILE_NAME
 			if not icon_file.is_file():
 				continue
+			
+			logger.info("Product icon file found: %s", icon_file)
 			try:
-				get_png_info(read_icon_file(icon_file))
+				info = get_png_info(read_icon_file(icon_file))
+				logger.debug("Product icon info: %r", info)
 			except ProductIconError as err:
 				raise ValueError(f"Invalid product icon '{icon_file}': {err}") from err
 
