@@ -108,6 +108,7 @@ MIN_VERSION_LZ4 = version.parse("4.2.0.171")
 MIN_VERSION_GZIP = version.parse("4.2.0.0")
 MIN_VERSION_SESSION_API = version.parse("4.2.0.285")
 MIN_VERSION_CA_CERTS = version.parse("4.3.18.15")
+MIN_VERSION_CACHE_ATTRIBUTES = version.parse("4.3.66.0")
 
 RPC_TIMEOUTS = {
 	"depot_installPackage": 4 * 3600,
@@ -2014,6 +2015,16 @@ class ServiceClient:
 	def messagebus_available(self) -> bool:
 		self.assert_connected()
 		return self._messagebus_available
+
+	@property
+	def cache_attributes_available(self) -> bool:
+		"""
+		Whether the server supports the cache attributes of ProductOnClient (cacheRequest, cacheStatus, cacheVersion, cacheInfo).
+
+		A server without support discards the attributes without an error, so this cannot be detected by trying.
+		"""
+		self.assert_connected()
+		return self.server_version >= MIN_VERSION_CACHE_ATTRIBUTES
 
 	def assert_messagebus_connected(self) -> None:
 		if not self.messagebus_available:

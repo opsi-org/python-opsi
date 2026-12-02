@@ -36,6 +36,7 @@ from warnings import catch_warnings, simplefilter
 import psutil
 import pytest
 from cryptography import x509
+from packaging import version
 
 from opsi import __version__
 from opsi.compression import compress, decompress
@@ -65,6 +66,7 @@ from opsi.opsi.messagebus import (
 )
 from opsi.opsi.service.client._service_client import (
 	DOWNLOAD_CHUNK_SIZE,
+	MIN_VERSION_CACHE_ATTRIBUTES,
 	MIN_VERSION_GZIP,
 	MIN_VERSION_LZ4,
 	MIN_VERSION_MESSAGEBUS,
@@ -1274,6 +1276,30 @@ def test_proxy(tmp_path: Path) -> None:
 		# 		client.connect()
 		# 		# with pytest.raises(OpsiServiceConnectionError, match=".*Name or service not known.*"):
 		# 		client.messagebus.connect()
+
+
+@pytest.mark.parametrize(
+	"server_version, expected",
+	(
+		(str(MIN_VERSION_CACHE_ATTRIBUTES), True),
+		("4.3.66.3", True),
+		("4.3.67.0", True),
+		("4.4.0.1", True),
+		("4.3.65.99", False),
+		("4.3.37.0", False),
+		("4.2.0.287", False),
+		("0", False),
+	),
+)
+def test_cache_attributes_available(server_version: str, expected: bool) -> None:
+	with ServiceClient("https://127.0.0.1:1", verify="accept_all") as client, mock.patch.object(client, "assert_connected"):
+		client.server_version = version.parse(server_version)
+		assert client.cache_attributes_available is expected
+
+
+def test_cache_attributes_available_requires_connection() -> None:
+	with ServiceClient("https://127.0.0.1:1", verify="accept_all", connect_timeout=1) as client, pytest.raises(OpsiServiceConnectionError):
+		_ = client.cache_attributes_available
 
 
 @pytest.mark.parametrize(
