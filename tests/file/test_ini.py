@@ -139,6 +139,27 @@ def test_list_sections_convenience(tmp_path: Path, path_type) -> None:
 	assert set(sections) == {"a", "b"}
 
 
+def test_list_options(tmp_path: Path) -> None:
+	file = tmp_path / "test.ini"
+	file.write_text("[a]\nx=1\nY = 2\n; comment\n[b]\nz=3\n[empty]\n", encoding=ENCODING)
+
+	with ini.open(file) as f:
+		assert f.list_options("a") == ["x", "y"]
+		assert f.list_options("b") == ["z"]
+		assert f.list_options("empty") == []
+		assert f.list_options("missing") == []
+
+
+@pytest.mark.parametrize("path_type", PATH_TYPES)
+def test_list_options_convenience(tmp_path: Path, path_type) -> None:
+	file = tmp_path / "test.ini"
+	file.write_text("[a]\nx=1\ny=2\n[b]\nz=3\n", encoding=ENCODING)
+
+	file = path_type(str(file))
+	assert ini.list_options(file, "a") == ["x", "y"]
+	assert ini.list_options(file, "missing") == []
+
+
 def test_roundtrip(tmp_path: Path) -> None:
 	file = tmp_path / "test.ini"
 

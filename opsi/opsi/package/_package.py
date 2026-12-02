@@ -39,8 +39,16 @@ from opsi.opsi.package._control_file_handling import (
 	dictify_product_dependencies,
 	dictify_product_properties,
 )
+from opsi.opsi.package._icon import (
+	PRODUCT_ICON_FILE_NAME,
+	ProductIconError,
+	create_product_icon,
+	find_unknown_icon_files,
+	get_png_info,
+	read_icon_file,
+)
 from opsi.opsi.package._legacy_control_file import LegacyControlFile
-from opsi.opsi.service.model.object import NetbootProduct, Product, ProductDependency, ProductProperty
+from opsi.opsi.service.model.object import NetbootProduct, Product, ProductDependency, ProductIcon, ProductProperty
 from opsi.serialization import json_encode
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
@@ -143,6 +151,7 @@ class OpsiPackage:
 		self.product_properties: list[ProductProperty] = []
 		self.product_dependencies: list[ProductDependency] = []
 		self.package_dependencies: list[PackageDependency] = []
+		self.product_icons: list[ProductIcon] = []
 		self.changelog: str = ""
 		self.temp_dir: Path | None = temp_dir
 		if package_archive:
@@ -197,6 +206,8 @@ class OpsiPackage:
 		control_file = self.find_and_parse_control_file(destination)
 		if new_product_id:
 			self.product.setId(new_product_id)
+			for product_icon in self.product_icons:
+				product_icon.setProductId(new_product_id)
 			self.generate_control_file(control_file)
 
 	def build_signature_data(self, package_archive: Path) -> SignatureData:
@@ -295,12 +306,54 @@ class OpsiPackage:
 				extract_archive(archive, temp_dir)  # file_pattern="control*" use all to also get changelog files
 
 			self.find_and_parse_control_file(temp_dir)
+			self.read_product_icons(temp_dir)
 
 			if not self.changelog:
 				for candidate in temp_dir.iterdir():
 					if "changelog" in candidate.name.lower():
 						self.changelog = candidate.read_text(encoding="utf-8", errors="ignore")
 						break
+
+	def read_product_icons(self, opsi_dir: Path) -> None:
+		"""
+		Read the product icons from the extracted `OPSI` directory into `product_icons`.
+		Invalid or unsupported icons are ignored with a warning, they never prevent the package from being used.
+		"""
+		self.product_icons = []
+		for unknown_file in find_unknown_icon_files(opsi_dir):
+			logger.warning("Ignoring unsupported icon file '%s' of product '%s'", unknown_file.name, self.product.id)
+
+		icon_file = opsi_dir / PRODUCT_ICON_FILE_NAME
+		if not icon_file.is_file():
+			return
+		try:
+			self.product_icons.append(
+				create_product_icon(
+					product_id=self.product.id,
+					product_version=self.product.productVersion,
+					package_version=self.product.packageVersion,
+					data=read_icon_file(icon_file),
+				)
+			)
+		except ProductIconError as err:
+			logger.warning("Ignoring invalid icon of product '%s': %s", self.product.id, err)
+
+	def check_product_icons(self, opsi_dirs: list[Path]) -> None:
+		"""
+		Check the product icons in the given `OPSI` source directories.
+		Raises `ValueError` if an icon does not meet the requirements.
+		"""
+		for opsi_dir in opsi_dirs:
+			for unknown_file in find_unknown_icon_files(opsi_dir):
+				logger.warning("Icon file '%s' is not supported and will be ignored by opsi", unknown_file)
+
+			icon_file = opsi_dir / PRODUCT_ICON_FILE_NAME
+			if not icon_file.is_file():
+				continue
+			try:
+				get_png_info(read_icon_file(icon_file))
+			except ProductIconError as err:
+				raise ValueError(f"Invalid product icon '{icon_file}': {err}") from err
 
 	def compare_version_with_control_file(self, control_file: Path, condition: Literal["==", "=", "<", "<=", ">", ">="]) -> bool:
 		opsi_package = OpsiPackage()
@@ -497,6 +550,7 @@ class OpsiPackage:
 		dirs = self.get_dirs(base_dir, custom_name, custom_only)
 		opsi_dir = dirs[PackageDirType.OPSI][0]
 		primary_control_file = self.find_and_parse_control_file(opsi_dir)
+		self.check_product_icons(dirs[PackageDirType.OPSI])
 
 		destination = (destination or Path()).absolute()
 		package_archive = destination / self.package_archive_name(custom_name)
