@@ -257,7 +257,7 @@ class OpsiPackage:
 		OTW16's required order (signature file first, then OPSI.tar.*, then the rest in any
 		order; this preserves whatever order was already there for the rest).
 		"""
-		if not isinstance(private_key.curve, REQUIRED_CURVE):
+		if not isinstance(private_key, EllipticCurvePrivateKey) or not isinstance(private_key.curve, REQUIRED_CURVE):
 			raise TypeError("Only ECDSA with curve P-256 (secp256r1) is accepted for package signing")
 
 		signature_data = self.build_signature_data(package_archive)

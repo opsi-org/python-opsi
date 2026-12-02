@@ -3,6 +3,10 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+import io
+import json
+import tarfile
+import time
 from contextlib import nullcontext
 from os import symlink
 from pathlib import Path
@@ -10,10 +14,16 @@ from shutil import copy
 from typing import Literal
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from hypothesis import given, settings
 from hypothesis.strategies import sampled_from
 
 from opsi.archive import ArchiveProgress, ArchiveProgressListener
+from opsi.crypt.hash import FileHashAlgorithm, hash_file
+from opsi.crypt.ssl import create_ca, generate_ec_keypair
 from opsi.logging import LOG_WARNING
 from opsi.opsi.package import (
 	OpsiPackage,
@@ -26,7 +36,9 @@ from opsi.opsi.package import (
 	parse_package_content_file,
 )
 from opsi.opsi.package._associated_files import PackageContentFileEntry, PackageContentFileEntryType
+from opsi.opsi.package._package import ARCHIVE_HASH_ALGORITHM_NAME, OPSI_SIGNATURE_FILENAME
 from opsi.opsi.service.model.object import NetbootProduct
+from opsi.serialization import json_encode
 from opsi.system.file.temp import TempDir
 from opsi.testing.helper import log_stream
 
@@ -360,10 +372,6 @@ def test_extract_package_with_signature_file(tmp_path: Path) -> None:
 	# archive. extract_package_archive must skip it instead of treating it as an
 	# <OPSI|CLIENT_DATA|SERVER_DATA> archive to extract (it is plain JSON, not a tar/zstd
 	# archive, so attempting to extract it would fail).
-	import io
-	import json
-	import tarfile
-
 	signed_archive = tmp_path / "tar_zstd_packaged_signed_42.0-1337.opsi"
 	with tarfile.open(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", "r") as src, tarfile.open(signed_archive, "w") as dst:
 		signature_bytes = json.dumps({"data": {}, "signatures": []}).encode("utf-8")
@@ -1127,3 +1135,144 @@ def test_package_data_from_archive() -> None:
 	assert result["id"] == "package_id-with_underscore-and-dash"
 	assert result["productVersion"] == "42.0"
 	assert result["packageVersion"] == "1337.1"
+
+
+def _signer_cert_and_key() -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
+	key = generate_ec_keypair()
+	cert, _ = create_ca(subject={"CN": "test signer"}, valid_days=1, key=key)
+	return cert, key
+
+
+@pytest.mark.linux
+def test_build_signature_data(tmp_path: Path) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	package = OpsiPackage(archive)
+
+	signature_data = package.build_signature_data(archive)
+
+	assert signature_data.schema_version == 1
+	assert signature_data.type == "opsi-package"
+	assert signature_data.package == {
+		"id": "localboot_new",
+		"productVersion": "42.0",
+		"packageVersion": "1337",
+	}
+	# creation_date must be a parseable UTC timestamp in the documented wire format
+	time.strptime(signature_data.creation_date, "%Y-%m-%dT%H:%M:%SZ")
+
+	with tarfile.open(archive, "r:") as tar:
+		file_members = [m for m in tar.getmembers() if m.isfile()]
+	assert {e.name for e in signature_data.archives} == {m.name for m in file_members}
+	assert all(e.hash_algorithm == ARCHIVE_HASH_ALGORITHM_NAME for e in signature_data.archives)
+
+	# Independently re-hash every member and compare against what build_signature_data produced
+	with tarfile.open(archive, "r:") as tar:
+		for member in file_members:
+			extracted = tmp_path / "extracted_member"
+			fileobj = tar.extractfile(member)
+			assert fileobj is not None
+			extracted.write_bytes(fileobj.read())
+			expected_hash = hash_file(extracted, FileHashAlgorithm.BLAKE3)
+			entry = next(e for e in signature_data.archives if e.name == member.name)
+			assert entry.hash == expected_hash
+			assert entry.size == member.size
+
+
+@pytest.mark.linux
+def test_build_signature_data_excludes_existing_signature_file(tmp_path: Path) -> None:
+	# Re-signing an already-signed package must not hash the old OPSI_SIGNATURE.json
+	# as if it were a protected top-level archive.
+	signed_archive = tmp_path / "tar_zstd_packaged_signed_42.0-1337.opsi"
+	with (
+		tarfile.open(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", "r") as src,
+		tarfile.open(signed_archive, "w") as dst,
+	):
+		old_signature_bytes = json.dumps({"data": {}, "signatures": []}).encode("utf-8")
+		old_signature_info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
+		old_signature_info.size = len(old_signature_bytes)
+		dst.addfile(old_signature_info, fileobj=io.BytesIO(old_signature_bytes))
+		for member in src.getmembers():
+			fileobj = src.extractfile(member) if member.isfile() else None
+			dst.addfile(member, fileobj=fileobj)
+
+	package = OpsiPackage(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi")
+	signature_data = package.build_signature_data(signed_archive)
+
+	assert OPSI_SIGNATURE_FILENAME not in {e.name for e in signature_data.archives}
+
+
+@pytest.mark.linux
+def test_sign_package_archive(tmp_path: Path) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	package = OpsiPackage(archive)
+	cert, key = _signer_cert_and_key()
+
+	with tarfile.open(archive, "r:") as tar:
+		members_before = {m.name: m.size for m in tar.getmembers() if m.isfile()}
+
+	package.sign_package_archive(archive, key, [cert])
+
+	with tarfile.open(archive, "r:") as tar:
+		members = tar.getmembers()
+		assert members[0].name == OPSI_SIGNATURE_FILENAME
+		signature_fileobj = tar.extractfile(members[0])
+		assert signature_fileobj is not None
+		signature_doc = json.loads(signature_fileobj.read())
+
+		# Every original member must still be present, unchanged, after the originals.
+		remaining = {m.name: m.size for m in members[1:] if m.isfile()}
+		assert remaining == members_before
+
+	assert signature_doc["data"]["package"] == {
+		"id": "localboot_new",
+		"productVersion": "42.0",
+		"packageVersion": "1337",
+	}
+	assert len(signature_doc["signatures"]) == 1
+	sig_entry = signature_doc["signatures"][0]
+	assert sig_entry["certificates"] == [cert.public_bytes(serialization.Encoding.PEM).decode("ascii")]
+
+	# The signature must actually verify against the canonical form of the signed data,
+	# using the signer's own public key - not just "a signature is present".
+	canonical = json_encode(signature_doc["data"], canonical=True)
+	key.public_key().verify(bytes.fromhex(sig_entry["signature"]), canonical, ec.ECDSA(hashes.SHA256()))
+
+
+@pytest.mark.linux
+def test_sign_package_archive_resign_replaces_old_signature(tmp_path: Path) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	package = OpsiPackage(archive)
+
+	first_cert, first_key = _signer_cert_and_key()
+	package.sign_package_archive(archive, first_key, [first_cert])
+	with tarfile.open(archive, "r:") as tar:
+		first_member_count = len(tar.getmembers())
+
+	second_cert, second_key = _signer_cert_and_key()
+	package.sign_package_archive(archive, second_key, [second_cert])
+
+	with tarfile.open(archive, "r:") as tar:
+		members = tar.getmembers()
+		assert [m.name for m in members].count(OPSI_SIGNATURE_FILENAME) == 1
+		assert members[0].name == OPSI_SIGNATURE_FILENAME
+		assert len(members) == first_member_count  # old signature replaced, not appended
+		signature_fileobj = tar.extractfile(members[0])
+		assert signature_fileobj is not None
+		signature_doc = json.loads(signature_fileobj.read())
+
+	assert signature_doc["signatures"][0]["certificates"] == [second_cert.public_bytes(serialization.Encoding.PEM).decode("ascii")]
+
+
+@pytest.mark.linux
+def test_sign_package_archive_rejects_non_ec_key(tmp_path: Path) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	package = OpsiPackage(archive)
+	cert, _ = _signer_cert_and_key()
+	rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+	with pytest.raises(TypeError):
+		package.sign_package_archive(archive, rsa_key, [cert])  # ty: ignore[invalid-argument-type]
