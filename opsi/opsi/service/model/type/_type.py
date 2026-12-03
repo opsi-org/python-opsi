@@ -529,19 +529,21 @@ def to_action_result(value: Any) -> str | None:
 
 
 def to_cache_request(value: Any) -> str | None:
-	value = to_string_lower(value)
-	if not value:
+	"""An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged."""
+	if value is None:
 		return None
-	if value not in ("none", "cache"):
+	value = to_string_lower(value)
+	if value and value not in ("none", "cache"):
 		raise ValueError(f"Bad cache request: '{value}'")
 	return value
 
 
 def to_cache_status(value: Any) -> str | None:
-	value = to_string_lower(value)
-	if not value:
+	"""An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged."""
+	if value is None:
 		return None
-	if value not in ("none", "caching", "cached", "failed"):
+	value = to_string_lower(value)
+	if value and value not in ("none", "caching", "cached", "failed"):
 		raise ValueError(f"Bad cache status: '{value}'")
 	return value
 
@@ -549,13 +551,13 @@ def to_cache_status(value: Any) -> str | None:
 def to_cache_version(value: Any) -> str | None:
 	"""
 	Version of a cached product: product version and package version, separated by a hyphen.
+
+	An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged.
 	"""
 	if value is None:
 		return None
 	value = to_string(value)
-	if not value:
-		return None
-	if not _CACHE_VERSION_REGEX.search(value):
+	if value and not _CACHE_VERSION_REGEX.search(value):
 		raise ValueError(f"Bad cache version: '{value}'")
 	return value
 

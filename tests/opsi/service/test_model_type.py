@@ -668,12 +668,13 @@ def test_to_action_result(value: str | None, expected: str | None, exc: type[Exc
 		("cache", "cache", None),
 		("none", "none", None),
 		("CACHE", "cache", None),
-		("", None, None),
+		(None, None, None),
+		("", "", None),
 		("cached", None, ValueError),
 		("setup", None, ValueError),
 	),
 )
-def test_to_cache_request(value: str, expected: str | None, exc: type[Exception] | None) -> None:
+def test_to_cache_request(value: str | None, expected: str | None, exc: type[Exception] | None) -> None:
 	if exc:
 		with pytest.raises(exc):
 			to_cache_request(value)
@@ -689,12 +690,13 @@ def test_to_cache_request(value: str, expected: str | None, exc: type[Exception]
 		("cached", "cached", None),
 		("failed", "failed", None),
 		("Cached", "cached", None),
-		("", None, None),
+		(None, None, None),
+		("", "", None),
 		("cache", None, ValueError),
 		("successful", None, ValueError),
 	),
 )
-def test_to_cache_status(value: str, expected: str | None, exc: type[Exception] | None) -> None:
+def test_to_cache_status(value: str | None, expected: str | None, exc: type[Exception] | None) -> None:
 	if exc:
 		with pytest.raises(exc):
 			to_cache_status(value)
@@ -709,7 +711,7 @@ def test_to_cache_status(value: str, expected: str | None, exc: type[Exception] 
 		("2024.09.1-3a", "2024.09.1-3a", None),
 		(f"{'a' * 32}-{'b' * 16}", f"{'a' * 32}-{'b' * 16}", None),
 		(None, None, None),
-		("", None, None),
+		("", "", None),
 		("1.0", None, ValueError),
 		("1.0-1-2", None, ValueError),
 		("1_0-1", None, ValueError),

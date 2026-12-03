@@ -459,12 +459,22 @@ def test_product_on_client_cache_attributes_reject_invalid_values(kwargs: dict[s
 		ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", **kwargs)
 
 
-def test_product_on_client_cache_info_is_truncated_but_can_be_emptied() -> None:
+def test_product_on_client_cache_info_is_truncated() -> None:
 	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheInfo="x" * 300)
 	assert poc.cacheInfo == "x" * 255
-	# An empty string is a value, not None. It overwrites the stored text when updating
-	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheInfo="")
-	assert poc.cacheInfo == ""
+
+
+def test_product_on_client_cache_attributes_distinguish_empty_string_and_none() -> None:
+	# An empty string resets an attribute when an object is updated, None and a missing attribute leave it unchanged
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheRequest="", cacheStatus="", cacheVersion="", cacheInfo="")
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("", "", "", "")
+	poc = ProductOnClient.from_dict(poc.to_dict())
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("", "", "", "")
+
+	poc = ProductOnClient(
+		"product1", "LocalbootProduct", "client.dom.tld", cacheRequest=None, cacheStatus=None, cacheVersion=None, cacheInfo=None
+	)
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
 
 
 def test_object_hash() -> None:
