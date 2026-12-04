@@ -15,7 +15,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from opsi.crypt.signing import EKU_OPSI_PACKAGE, generate_signing_keypair, load_trust_store
+from opsi.crypt.signing import EKU_OPSI_PACKAGE, SigningAlgorithm, generate_signing_keypair, load_trust_store
 from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	add_signature_to_document,
@@ -122,14 +122,47 @@ def test_verify_signature_document_rejects_chain_signed_by_other_key(signing_pki
 	assert result.reason == "Certificate chain does not lead to a trusted root"
 
 
-def test_verify_signature_document_rejects_signer_key_on_other_curve(signing_pki: SigningPki) -> None:
-	cert, _ = signing_pki.issue_signer(key=ec.generate_private_key(ec.SECP384R1()))
+def test_verify_signature_document_rejects_signature_algorithm_that_does_not_match_the_signer_key(signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer(key=ec.generate_private_key(ec.SECP256R1()))
 	doc = create_signature_document(_data(), generate_signing_keypair(), [cert])
 
 	result = _verify(doc, signing_pki.trust_store)
 
 	assert not result.valid
-	assert result.signers[0].reason == "Signer certificate's key is not ECDSA P-256"
+	assert result.signers[0].reason == "Signer certificate's key does not match the signature algorithm"
+
+
+@pytest.mark.parametrize(("root_algorithm", "signer_algorithm"), [(a, b) for a in SigningAlgorithm for b in SigningAlgorithm])
+def test_verify_signature_document_accepts_signer_of_any_allowed_method_below_root_of_any_allowed_method(
+	root_algorithm: SigningAlgorithm, signer_algorithm: SigningAlgorithm
+) -> None:
+	pki = SigningPki.create(algorithm=root_algorithm)
+	signer = pki.issue_signer(key=generate_signing_keypair(signer_algorithm))
+
+	result = _verify_chain(pki, signer)
+
+	assert result.valid
+
+
+@pytest.mark.parametrize(
+	"root_key",
+	[ec.generate_private_key(ec.SECP256R1()), rsa.generate_private_key(public_exponent=65537, key_size=2048)],
+	ids=["P-256", "RSA"],
+)
+def test_verify_signature_document_rejects_certificate_signed_with_a_method_that_is_not_allowed(root_key: Any) -> None:
+	root_cert, _ = create_ca(subject={"CN": "test root"}, valid_days=10, key=root_key, path_length=1)
+	pki = SigningPki(
+		root_cert=root_cert,
+		root_key=root_key,
+		trust_store=TrustStore(mode="enforce", trusted_roots=[root_cert]),
+		algorithm=SigningAlgorithm.ML_DSA_87,
+	)
+	signer = pki.issue_signer()
+
+	result = _verify_chain(pki, signer)
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=test signer' is signed with a method that is not allowed"
 
 
 def _verify_chain(pki: SigningPki, signer: tuple[x509.Certificate, Any], *chain: x509.Certificate) -> Any:
@@ -328,11 +361,13 @@ def test_verify_signature_document_is_valid_if_one_of_several_signatures_verifie
 	assert [signer.valid for signer in result.signers] == [False, True]
 
 
-@pytest.mark.parametrize("key", [rsa.generate_private_key(public_exponent=65537, key_size=2048), ec.generate_private_key(ec.SECP384R1())])
-def test_create_signature_document_rejects_key_other_than_p256(signing_pki: SigningPki, key: Any) -> None:
+@pytest.mark.parametrize(
+	"key", [rsa.generate_private_key(public_exponent=65537, key_size=2048), ec.generate_private_key(ec.SECP256R1())], ids=["RSA", "P-256"]
+)
+def test_create_signature_document_rejects_key_of_a_method_that_is_not_allowed(signing_pki: SigningPki, key: Any) -> None:
 	cert, _ = signing_pki.issue_signer()
 
-	with pytest.raises(TypeError, match="P-256"):
+	with pytest.raises(TypeError, match="Only the methods"):
 		create_signature_document(_data(), key, [cert])
 
 
@@ -413,7 +448,7 @@ def test_create_signature_document_writes_signature_entry_with_type_algorithm_si
 	entry = create_signature_document(_data(), key, [cert])["signatures"][0]
 
 	assert entry["type"] == "x509"
-	assert entry["signature_algorithm"] == "ECDSA-SHA256"
+	assert entry["signature_algorithm"] == signing_pki.algorithm.value
 	assert entry["signer"] == "CN=test signer"
 	assert entry["certificates"] == [as_pem(cert)]
 	assert base64.b64decode(entry["value"], validate=True)

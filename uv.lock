@@ -1207,7 +1207,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.36.2"
+version = "4.3.37.3"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -1267,7 +1267,7 @@ requires-dist = [
     { name = "blake3", specifier = ">=1.0.8" },
     { name = "colorlog", specifier = ">=6.10.1" },
     { name = "configupdater", specifier = ">=3.2" },
-    { name = "cryptography", specifier = ">=46.0.5" },
+    { name = "cryptography", specifier = ">=49.0.0" },
     { name = "distro", specifier = ">=1.9.0" },
     { name = "dnspython", specifier = ">=2.7.0" },
     { name = "dotenv", specifier = ">=0.9.9" },

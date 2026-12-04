@@ -16,15 +16,15 @@ from typing import Any, Literal
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from hypothesis import given, settings
 from hypothesis.strategies import sampled_from
 
 from opsi.archive import ArchiveProgress, ArchiveProgressListener
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.crypt.signing import generate_signing_keypair
+from opsi.crypt.signing._algorithm import SigningPrivateKey, verify_data
 from opsi.crypt.signing._signing import create_signature_document
 from opsi.crypt.signing._trust import SigningError, TrustStore
 from opsi.crypt.ssl import create_ca
@@ -1146,7 +1146,7 @@ def test_package_data_from_archive() -> None:
 	assert result["packageVersion"] == "1337.1"
 
 
-def _signer_cert_and_key() -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
+def _signer_cert_and_key() -> tuple[x509.Certificate, SigningPrivateKey]:
 	key = generate_signing_keypair()
 	cert, _ = create_ca(subject={"CN": "test signer"}, valid_days=1, key=key)
 	return cert, key
@@ -1246,7 +1246,7 @@ def test_sign_package_archive(tmp_path: Path) -> None:
 	# The signature must actually verify against the canonical form of the signed data,
 	# using the signer's own public key - not just "a signature is present".
 	canonical = json_encode(signature_doc["data"], canonical=True)
-	key.public_key().verify(base64.b64decode(sig_entry["value"], validate=True), canonical, ec.ECDSA(hashes.SHA256()))
+	verify_data(key.public_key(), base64.b64decode(sig_entry["value"], validate=True), canonical)
 
 
 @pytest.mark.linux

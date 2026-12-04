@@ -41,9 +41,9 @@ from opsi.crypt.signing._trust import SigningError, SigningVerifyMode, TrustStor
 from opsi.logging import get_logger
 
 if TYPE_CHECKING:
-	from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 	from cryptography.x509 import Certificate
 
+	from opsi.crypt.signing._algorithm import SigningPrivateKey
 	from opsi.opsi.service.model.object import Product
 
 logger = get_logger("opsi.opsi.package._signing")
@@ -189,9 +189,7 @@ def build_package_signature_data(product: Product, package_archive: Path) -> Pac
 	)
 
 
-def sign_package_archive(
-	product: Product, package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]
-) -> None:
+def sign_package_archive(product: Product, package_archive: Path, private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
 	"""
 	Sign an already-built .opsi package in place.
 
@@ -211,7 +209,7 @@ def sign_package_archive(
 	logger.notice("Signed package '%s' (%d archives)", package_archive, len(signature_data.archives))
 
 
-def add_signature_to_package(package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]) -> None:
+def add_signature_to_package(package_archive: Path, private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
 	"""
 	Add a further signature to an already signed package without rebuilding the manifest.
 

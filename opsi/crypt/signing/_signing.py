@@ -11,7 +11,7 @@ A signature document is `{"data": {...}, "signatures": [{"type": "x509", "signer
 It names its purpose in `data.type`, for example a package or repository metadata.
 The verifier requires the extended key usage that matches this purpose in the signer certificate.
 
-Only ECDSA with curve P-256 (secp256r1) and SHA-256 is accepted.
+Only the methods `ML-DSA-87` and `ECDSA-SHA384` (P-384) are accepted, see `SigningAlgorithm`.
 Certificate and CSR creation and generic certificate utilities live in `opsi.crypt.ssl`.
 Revocation is a fingerprint list only (no CRL/OCSP), there is no timestamping and no rollback protection.
 """
@@ -22,14 +22,21 @@ import base64
 import datetime
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeIs
+from typing import TYPE_CHECKING, Any
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
 
+from opsi.crypt.signing._algorithm import (
+	SigningAlgorithm,
+	SigningPrivateKey,
+	get_key_algorithm,
+	is_allowed_certificate_signature,
+	is_issued_by,
+	sign_data,
+	verify_data,
+)
 from opsi.crypt.signing._trust import TrustStore
 from opsi.crypt.ssl import format_signer_subject
 from opsi.logging import get_logger
@@ -38,19 +45,13 @@ from opsi.serialization import json_encode
 if TYPE_CHECKING:
 	from collections.abc import Iterator
 
-	from cryptography.hazmat.primitives.asymmetric.types import PublicKeyTypes
 	from cryptography.x509 import Certificate
 
 logger = get_logger("opsi.crypt.signing")
 
-SIGNING_CURVE = ec.SECP256R1
-SIGNING_HASH_ALGORITHM = hashes.SHA256
 SIGNING_SCHEMA_VERSION = 1
 SIGNING_SIGNATURE_TYPE = "x509"
-SIGNING_SIGNATURE_ALGORITHM = "ECDSA-SHA256"
 SIGNING_MAX_INTERMEDIATE_CERTS = 2
-# Hash algorithms accepted for the signatures of certificates
-SIGNING_CERT_HASH_ALGORITHMS = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
 
 # The OIDs are below the private enterprise number of uib (IANA 23807). 1.3.6.1.4.1.23807.1 is the arc
 # of opsi and .1 below it holds the extended key usages for signing, see signing-trust.md of opsi-spec.
@@ -119,29 +120,21 @@ def parse_signature_document(raw: bytes | str) -> dict[str, Any]:
 	return document
 
 
-def generate_signing_keypair() -> EllipticCurvePrivateKey:
-	"""Generate a private key of the only accepted signing type (ECDSA, P-256)."""
-	return ec.generate_private_key(SIGNING_CURVE())
-
-
-def _has_signing_curve(public_key: PublicKeyTypes) -> TypeIs[EllipticCurvePublicKey]:
-	return isinstance(public_key, EllipticCurvePublicKey) and isinstance(public_key.curve, SIGNING_CURVE)
-
-
-def _signature_entry(data: dict[str, Any], private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
-	if not isinstance(private_key, EllipticCurvePrivateKey) or not isinstance(private_key.curve, SIGNING_CURVE):
-		raise TypeError("Only ECDSA with curve P-256 (secp256r1) is accepted for signing")
-	signature = private_key.sign(json_encode(data, canonical=True), ec.ECDSA(SIGNING_HASH_ALGORITHM()))
+def _signature_entry(data: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
+	algorithm = get_key_algorithm(private_key)
+	if algorithm is None:
+		raise TypeError(f"Only the methods {', '.join(SigningAlgorithm)} are allowed for signing, got {type(private_key).__name__}")
+	signature = sign_data(private_key, json_encode(data, canonical=True))
 	return {
 		"type": SIGNING_SIGNATURE_TYPE,
 		"signer": format_signer_subject(cert_chain[0]) if cert_chain else "",
-		"signature_algorithm": SIGNING_SIGNATURE_ALGORITHM,
+		"signature_algorithm": algorithm.value,
 		"certificates": [cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in cert_chain],
 		"value": base64.b64encode(signature).decode("ascii"),
 	}
 
 
-def create_signature_document(data: dict[str, Any], private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
+def create_signature_document(data: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
 	"""
 	Sign `data` and return the signature document.
 
@@ -149,22 +142,20 @@ def create_signature_document(data: dict[str, Any], private_key: EllipticCurvePr
 	----------
 	data : dict
 		The data to sign. It is canonicalized before signing.
-	private_key : EllipticCurvePrivateKey
-		Signing key. Only ECDSA with curve P-256 is accepted.
+	private_key : SigningPrivateKey
+		Signing key. Only `ML-DSA-87` and ECDSA with the curve P-384 are accepted.
 	cert_chain : list[Certificate]
 		Certificate chain of the signer, signer certificate first.
 
 	Raises
 	------
 	TypeError
-		If the key is not an ECDSA P-256 key.
+		If the key is not of an allowed method.
 	"""
 	return {"data": data, "signatures": [_signature_entry(data, private_key, cert_chain)]}
 
 
-def add_signature_to_document(
-	signature_document: dict[str, Any], private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]
-) -> None:
+def add_signature_to_document(signature_document: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
 	"""
 	Add a signature of the existing `data` to `signature_document` in place.
 
@@ -173,28 +164,19 @@ def add_signature_to_document(
 	Raises
 	------
 	TypeError
-		If the key is not an ECDSA P-256 key.
+		If the key is not of an allowed method.
 	"""
 	signature_document["signatures"].append(_signature_entry(signature_document["data"], private_key, cert_chain))
-
-
-def _issued_by(cert: Certificate, issuer: Certificate) -> bool:
-	"""Return `True` if the name of the issuer matches and `issuer` created the signature of `cert`."""
-	try:
-		cert.verify_directly_issued_by(issuer)
-	except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm):
-		return False
-	return True
 
 
 def _find_paths(path: list[Certificate], intermediates: list[Certificate], anchors: list[Certificate]) -> Iterator[list[Certificate]]:
 	"""Yield all paths from the last certificate of `path` to a trust anchor."""
 	current = path[-1]
 	for anchor in anchors:
-		if _issued_by(current, anchor):
+		if is_issued_by(current, anchor):
 			yield [*path, anchor]
 	for intermediate in intermediates:
-		if all(intermediate is not cert for cert in path) and _issued_by(current, intermediate):
+		if all(intermediate is not cert for cert in path) and is_issued_by(current, intermediate):
 			yield from _find_paths([*path, intermediate], intermediates, anchors)
 
 
@@ -206,8 +188,8 @@ def _get_extension(cert: Certificate, extension_class: type[x509.ExtensionType])
 
 
 def _check_signer_certificate(cert: Certificate, required_eku: x509.ObjectIdentifier) -> str:
-	if not _has_signing_curve(cert.public_key()):
-		return "Signer certificate's key is not ECDSA P-256"
+	if get_key_algorithm(cert.public_key()) is None:
+		return "Signer certificate's key is not of an allowed method"
 	basic_constraints = _get_extension(cert, x509.BasicConstraints)
 	if basic_constraints is not None and basic_constraints.ca:
 		return "Signer certificate must not be a CA"
@@ -251,8 +233,8 @@ def _check_certificate_path(path: list[Certificate], trust_store: TrustStore, re
 			issuer = path[index + 1]
 			if cert.not_valid_before_utc < issuer.not_valid_before_utc or cert.not_valid_after_utc > issuer.not_valid_after_utc:
 				return f"{name} is valid longer than its issuer"
-			if not isinstance(cert.signature_hash_algorithm, SIGNING_CERT_HASH_ALGORITHMS):
-				return f"{name} is signed with a weak hash algorithm"
+			if not is_allowed_certificate_signature(cert, issuer):
+				return f"{name} is signed with a method that is not allowed"
 		if index > 0 and (reason := _check_ca_certificate(cert, index - 1, required_eku)):
 			return f"{name} {reason}"
 	return ""
@@ -331,7 +313,7 @@ def verify_signature_document(
 		if not isinstance(entry, dict) or entry.get("type") != SIGNING_SIGNATURE_TYPE:
 			logger.warning("Skipping signature entry of unknown type: %r", entry.get("type") if isinstance(entry, dict) else entry)
 			continue
-		if entry.get("signature_algorithm") != SIGNING_SIGNATURE_ALGORITHM:
+		if entry.get("signature_algorithm") not in tuple(SigningAlgorithm):
 			logger.warning("Skipping signature entry with unknown algorithm: %r", entry.get("signature_algorithm"))
 			continue
 		try:
@@ -352,11 +334,11 @@ def verify_signature_document(
 		)
 		signers.append(info)
 		signer_public_key = signer_cert.public_key()
-		if not _has_signing_curve(signer_public_key):
-			info.reason = "Signer certificate's key is not ECDSA P-256"
+		if get_key_algorithm(signer_public_key) != entry["signature_algorithm"]:
+			info.reason = "Signer certificate's key does not match the signature algorithm"
 			continue
 		try:
-			signer_public_key.verify(sig_bytes, canonical, ec.ECDSA(SIGNING_HASH_ALGORITHM()))
+			verify_data(signer_public_key, sig_bytes, canonical)
 		except InvalidSignature:
 			info.reason = "Signature does not match signed data"
 			continue

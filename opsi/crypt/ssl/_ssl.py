@@ -12,8 +12,9 @@ from warnings import deprecated
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey, MLDSA87PublicKey
 from cryptography.x509 import CertificateBuilder, CertificateSigningRequestBuilder
 
 from opsi.logging import get_logger
@@ -23,6 +24,18 @@ CA_KEY_BITS = 4096
 SERVER_KEY_BITS = 4096
 
 logger = get_logger("opsi")
+
+CertPrivateKey = rsa.RSAPrivateKey | EllipticCurvePrivateKey | MLDSA87PrivateKey
+CertPublicKey = rsa.RSAPublicKey | EllipticCurvePublicKey | MLDSA87PublicKey
+
+
+def _signature_hash_algorithm(key: CertPrivateKey) -> hashes.SHA256 | hashes.SHA384 | None:
+	"""Hash algorithm for the signature of a certificate: none for ML-DSA, SHA-384 for the curve P-384 and SHA-256 otherwise."""
+	if isinstance(key, MLDSA87PrivateKey):
+		return None
+	if isinstance(key, EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP384R1):
+		return hashes.SHA384()
+	return hashes.SHA256()
 
 
 def x509_name_to_dict(x509_name: x509.Name) -> dict[str, str]:
@@ -81,12 +94,12 @@ def create_x509_name(subject: dict[str, str | None] | None = None) -> x509.Name:
 	return x509_name_from_dict(subj)
 
 
-def as_pem(cert_or_key: x509.Certificate | rsa.RSAPrivateKey | EllipticCurvePrivateKey, passphrase: str | None = None) -> str:
+def as_pem(cert_or_key: x509.Certificate | CertPrivateKey, passphrase: str | None = None) -> str:
 	if isinstance(cert_or_key, x509.Certificate):
 		if passphrase:
 			raise ValueError("Passphrase not supported for certificates")
 		return cert_or_key.public_bytes(encoding=serialization.Encoding.PEM).decode("ascii")
-	if isinstance(cert_or_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey)):
+	if isinstance(cert_or_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey, MLDSA87PrivateKey)):
 		return cert_or_key.private_bytes(
 			encoding=serialization.Encoding.PEM,
 			format=serialization.PrivateFormat.PKCS8,
@@ -97,14 +110,14 @@ def as_pem(cert_or_key: x509.Certificate | rsa.RSAPrivateKey | EllipticCurvePriv
 	raise TypeError(f"Invalid type: {cert_or_key}")
 
 
-def read_key_from_file(key_file: str | Path, passphrase: str | None = None) -> rsa.RSAPrivateKey | EllipticCurvePrivateKey:
+def read_key_from_file(key_file: str | Path, passphrase: str | None = None) -> CertPrivateKey:
 	if not isinstance(key_file, Path):
 		key_file = Path(key_file)
 	try:
 		private_key = serialization.load_pem_private_key(
 			key_file.read_text(encoding="utf-8").encode("utf-8"), password=passphrase.encode("utf-8") if passphrase else None
 		)
-		if not isinstance(private_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey)):
+		if not isinstance(private_key, (rsa.RSAPrivateKey, EllipticCurvePrivateKey, MLDSA87PrivateKey)):
 			raise TypeError(f"Not a RSA or EC private key, but {private_key.__class__.__name__}")
 		return private_key
 	except ValueError as err:
@@ -138,14 +151,14 @@ def create_ca(
 	*,
 	subject: x509.Name | dict[str, str],
 	valid_days: int,
-	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	key: CertPrivateKey | None = None,
 	bits: int = CA_KEY_BITS,
 	permitted_domains: list[str] | set[str] | tuple[str] | None = None,
-	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	ca_key: CertPrivateKey | None = None,
 	ca_cert: x509.Certificate | None = None,
 	path_length: int = 0,
 	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey]:
+) -> tuple[x509.Certificate, CertPrivateKey]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -215,7 +228,7 @@ def create_ca(
 			x509.NameConstraints(permitted_subtrees=[x509.DNSName(dom.lstrip(".")) for dom in permitted_domains], excluded_subtrees=None),
 			critical=True,
 		)
-	return (builder.sign(ca_key, hashes.SHA256()), key)
+	return (builder.sign(ca_key, _signature_hash_algorithm(ca_key)), key)
 
 
 @overload
@@ -225,13 +238,13 @@ def create_server_cert(
 	valid_days: int,
 	ip_addresses: set,
 	hostnames: set,
-	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
+	ca_key: CertPrivateKey,
 	ca_cert: x509.Certificate,
-	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	key: CertPrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
 	key_usage: x509.KeyUsage | None = None,
 	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey]: ...
+) -> tuple[x509.Certificate, CertPrivateKey]: ...
 
 
 @overload
@@ -241,9 +254,9 @@ def create_server_cert(
 	valid_days: int,
 	ip_addresses: set,
 	hostnames: set,
-	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
+	ca_key: CertPrivateKey,
 	ca_cert: x509.Certificate,
-	public_key: rsa.RSAPublicKey | EllipticCurvePublicKey,
+	public_key: CertPublicKey,
 	bits: int = SERVER_KEY_BITS,
 	key_usage: x509.KeyUsage | None = None,
 	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
@@ -256,14 +269,14 @@ def create_server_cert(
 	valid_days: int,
 	ip_addresses: set,
 	hostnames: set,
-	ca_key: rsa.RSAPrivateKey | EllipticCurvePrivateKey,
+	ca_key: CertPrivateKey,
 	ca_cert: x509.Certificate,
-	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	key: CertPrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
-	public_key: rsa.RSAPublicKey | EllipticCurvePublicKey | None = None,
+	public_key: CertPublicKey | None = None,
 	key_usage: x509.KeyUsage | None = None,
 	extended_key_usage: list[x509.ObjectIdentifier] | None = None,
-) -> tuple[x509.Certificate, rsa.RSAPrivateKey | EllipticCurvePrivateKey | None]:
+) -> tuple[x509.Certificate, CertPrivateKey | None]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -318,7 +331,7 @@ def create_server_cert(
 		critical=False,
 	)
 	builder = builder.add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
-	return (builder.sign(ca_key, hashes.SHA256()), returned_key)
+	return (builder.sign(ca_key, _signature_hash_algorithm(ca_key)), returned_key)
 
 
 def create_server_cert_signing_request(
@@ -326,9 +339,9 @@ def create_server_cert_signing_request(
 	subject: x509.Name | dict[str, str],
 	ip_addresses: set,
 	hostnames: set,
-	key: rsa.RSAPrivateKey | EllipticCurvePrivateKey | None = None,
+	key: CertPrivateKey | None = None,
 	bits: int = SERVER_KEY_BITS,
-) -> tuple[x509.CertificateSigningRequest, rsa.RSAPrivateKey | EllipticCurvePrivateKey]:
+) -> tuple[x509.CertificateSigningRequest, CertPrivateKey]:
 	if not isinstance(subject, x509.Name):
 		subject = x509_name_from_dict(cast(dict[str, str | None], subject))
 
@@ -346,7 +359,7 @@ def create_server_cert_signing_request(
 	builder = CertificateSigningRequestBuilder(subject_name=subject)
 	builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
 	builder = builder.add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
-	return (builder.sign(key, hashes.SHA256()), key)
+	return (builder.sign(key, _signature_hash_algorithm(key)), key)
 
 
 def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
