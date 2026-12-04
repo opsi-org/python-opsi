@@ -25,6 +25,7 @@ from opsi.opsi.package._icon import (
 	create_product_icon,
 	get_png_info,
 )
+from opsi.opsi.package._open import PackageVerificationError, open_package_archive
 from opsi.opsi.package._package import (
 	OpsiPackage,
 	PackageDependency,
@@ -53,6 +54,7 @@ __all__ = [
 	"PackageContentFileEntry",
 	"PackageContentFileEntryType",
 	"PackageDependency",
+	"PackageVerificationError",
 	"PngInfo",
 	"ProductIconError",
 	"RepoMetaMetadataFileType",
@@ -69,6 +71,7 @@ __all__ = [
 	"create_product_dependencies",
 	"create_product_icon",
 	"get_png_info",
+	"open_package_archive",
 	"package_data_from_archive",
 	"parse_package_content_file",
 	"read_package_signature_file",

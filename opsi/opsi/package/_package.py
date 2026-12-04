@@ -132,24 +132,43 @@ class OpsiPackage:
 		with TempDir(base_dir=self.temp_dir) as temp_dir:
 			logger.debug("Extracting archive %s", package_archive)
 			extract_archive(package_archive, temp_dir)
-			# Extract <OPSI|CLIENT_DATA|SERVER_DATA>.<custom> after <OPSI|CLIENT_DATA|SERVER_DATA>
-			# BOOT has no custom variants and is extracted to its own directory.
-			# If data is extracted into the same folder custom archive has precedence.
-			for archive in sorted(temp_dir.iterdir(), key=lambda a: len(a.name.split("."))):
-				if archive.name == OPSI_SIGNATURE_FILENAME:  # signature file, not an archive to extract
-					continue
-				folder_name = archive.name
-				if custom_separated:
-					while folder_name.endswith((".zstd", ".gz", ".bz2", ".cpio", ".tar")):
-						folder_name = folder_name.rsplit(".", 1)[0]
-				else:
-					# Same folder for CLIENT_DATA and CLIENT_DATA.<custom>
-					folder_name = archive.name.split(".", 1)[0]
-				extract_archive(
-					archive,
-					destination / folder_name,
-					progress_listener=progress_listener,
-				)
+			self.extract_package_archives(
+				temp_dir, destination, new_product_id=new_product_id, custom_separated=custom_separated, progress_listener=progress_listener
+			)
+
+	def extract_package_archives(
+		self,
+		directory: Path,
+		destination: Path,
+		*,
+		new_product_id: str | None = None,
+		custom_separated: bool = False,
+		progress_listener: ArchiveProgressListener | None = None,
+	) -> None:
+		"""
+		Extract the top-level archives of a package that are in `directory` to `destination`.
+
+		The directory holds the files of the outer package archive, like the result of `extract_archive` for a package.
+		The other parameters are the same as in `extract_package_archive`.
+		"""
+		# Extract <OPSI|CLIENT_DATA|SERVER_DATA>.<custom> after <OPSI|CLIENT_DATA|SERVER_DATA>
+		# BOOT has no custom variants and is extracted to its own directory.
+		# If data is extracted into the same folder custom archive has precedence.
+		for archive in sorted(directory.iterdir(), key=lambda a: len(a.name.split("."))):
+			if archive.name == OPSI_SIGNATURE_FILENAME:  # signature file, not an archive to extract
+				continue
+			folder_name = archive.name
+			if custom_separated:
+				while folder_name.endswith((".zstd", ".gz", ".bz2", ".cpio", ".tar")):
+					folder_name = folder_name.rsplit(".", 1)[0]
+			else:
+				# Same folder for CLIENT_DATA and CLIENT_DATA.<custom>
+				folder_name = archive.name.split(".", 1)[0]
+			extract_archive(
+				archive,
+				destination / folder_name,
+				progress_listener=progress_listener,
+			)
 
 		control_file = self.find_and_parse_control_file(destination)
 		if new_product_id:
@@ -162,19 +181,28 @@ class OpsiPackage:
 		with TempDir(base_dir=self.temp_dir) as temp_dir:
 			logger.debug("Extracting archive %s", package_archive)
 			extract_archive(package_archive, temp_dir, file_pattern="OPSI.*")
-			archives = list(temp_dir.glob("OPSI.*"))
-			if len(archives) == 0:
-				raise RuntimeError(f"No OPSI archive '{package_archive}'")
+			self.from_extracted_package(temp_dir)
 
+	def from_extracted_package(self, directory: Path) -> None:
+		"""
+		Read the metadata of the package from the archives OPSI in `directory`.
+
+		The directory holds the files of the outer package archive, like the result of `extract_archive` for a package.
+		"""
+		archives = list(directory.glob("OPSI.*"))
+		if len(archives) == 0:
+			raise RuntimeError(f"No OPSI archive in '{directory}'")
+
+		with TempDir(base_dir=self.temp_dir) as opsi_dir:
 			# Extract custom last
 			for archive in sorted(archives, key=lambda a: len(a.name.split("."))):
-				extract_archive(archive, temp_dir)  # file_pattern="control*" use all to also get changelog files
+				extract_archive(archive, opsi_dir)  # file_pattern="control*" use all to also get changelog files
 
-			self.find_and_parse_control_file(temp_dir)
-			self.read_product_icons(temp_dir)
+			self.find_and_parse_control_file(opsi_dir)
+			self.read_product_icons(opsi_dir)
 
 			if not self.changelog:
-				for candidate in temp_dir.iterdir():
+				for candidate in opsi_dir.iterdir():
 					if "changelog" in candidate.name.lower():
 						self.changelog = candidate.read_text(encoding="utf-8", errors="ignore")
 						break

@@ -42,12 +42,14 @@ from opsi.crypt.signing._signing import (
 )
 from opsi.crypt.signing._trust import SigningError, SigningVerifyMode, TrustStore
 from opsi.logging import get_logger
+from opsi.system.file.temp import TempDir
 
 if TYPE_CHECKING:
 	from cryptography.x509 import Certificate
 
 	from opsi.crypt.signing._algorithm import SigningPrivateKey
 	from opsi.crypt.signing._signer import Signer
+	from opsi.opsi.package._package import OpsiPackage
 	from opsi.opsi.service.model.object import Product
 
 logger = get_logger("opsi.opsi.package._signing")
@@ -62,6 +64,7 @@ PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME = "BLAKE3"
 OPSI_SIGNATURE_MAX_FILE_SIZE = 1024 * 1024  # 1 MiB
 OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES = 1000
 OPSI_ARCHIVE_PREFIX = "OPSI.tar."
+OPSI_ARCHIVE_NAME_PREFIX = "OPSI."
 
 _IDENTIFIER = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 _ARCHIVE_NAME_PATTERNS = (
@@ -363,41 +366,59 @@ def _check_package_data(data: dict[str, Any]) -> str:
 	return ""
 
 
-def _check_package_identity(package_archive: Path, identity: dict[str, str]) -> str:
-	"""Compare the signed package identity with the metadata of the archive OPSI. Return the reason on a mismatch."""
+class _TeeReader(io.RawIOBase):
+	"""Reads from a stream and writes everything that is read to a file, so that the data is hashed and saved in one pass."""
+
+	def __init__(self, source: io.BufferedIOBase, sink: io.BufferedIOBase) -> None:
+		self._source = source
+		self._sink = sink
+
+	def readable(self) -> bool:
+		return True
+
+	def readinto(self, buffer: Any) -> int:
+		size = self._source.readinto(buffer) or 0
+		if size:
+			self._sink.write(memoryview(buffer)[:size])
+		return size
+
+
+def _check_package_identity(directory: Path, identity: dict[str, str], temp_dir: Path | None) -> tuple[str, OpsiPackage | None]:
+	"""
+	Read the metadata of the archives OPSI in `directory` and compare it with the signed package identity.
+
+	Returns the reason on a mismatch and the package.
+	"""
 	# Imported here because _package imports this module
 	from opsi.opsi.package._package import OpsiPackage
 
+	opsi_package = OpsiPackage(temp_dir=temp_dir)
 	try:
-		product = OpsiPackage(package_archive).product
+		opsi_package.from_extracted_package(directory)
+		product = opsi_package.product
 	except Exception as err:
-		return f"Could not read the metadata of the archive OPSI: {err}"
+		return f"Could not read the metadata of the archive OPSI: {err}", None
 	actual = {"product_id": product.id, "product_version": product.productVersion, "package_version": product.packageVersion}
 	if identity != actual:
-		return f"The package identity {identity} does not match the metadata of the archive OPSI {actual}"
-	return ""
+		return f"The package identity {identity} does not match the metadata of the archive OPSI {actual}", None
+	return "", opsi_package
 
 
-def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> PackageVerificationResult:
+def _verify_package(
+	package_archive: Path, trust_store: TrustStore, extract_dir: Path, *, extract_all: bool, temp_dir: Path | None = None
+) -> tuple[PackageVerificationResult, OpsiPackage | None]:
 	"""
-	Verify the signature of a package archive with the 8-step procedure of the signing spec.
+	Verify a package with the 8-step procedure of the signing spec and extract its archives while they are hashed.
 
-	The full check always runs regardless of the mode. `trust_store.mode` only tells the CALLER
-	what to do with a failing result (reject or warn and continue). That policy belongs to the
-	caller (e.g. the import step of opsiconfd), not to this function. Only with mode "off" the
-	verification is skipped.
-
-	After the archives are verified, the signed package identity is compared with the metadata of
-	the archive OPSI.
+	The top-level archives are written to `extract_dir` (only the archives OPSI if `extract_all` is not set) while
+	they are hashed, so that exactly the verified data can be unpacked later. Returns the result and, if the
+	package is valid, the package with the metadata of the verified archive OPSI.
 	"""
 	mode = trust_store.mode
-	if mode == "off":
-		return PackageVerificationResult(valid=True, mode=mode, reason="Verification disabled")
-
 	signers: list[SignerInfo] = []
 
-	def failed(reason: str) -> PackageVerificationResult:
-		return PackageVerificationResult(valid=False, mode=mode, reason=reason, signers=signers)
+	def failed(reason: str) -> tuple[PackageVerificationResult, None]:
+		return PackageVerificationResult(valid=False, mode=mode, reason=reason, signers=signers), None
 
 	try:
 		with tarfile.open(package_archive, "r:") as tar:
@@ -470,14 +491,43 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 				# (a hard property of the tar format), and member.size == entry["size"] is already
 				# guaranteed by the check above, so no separate oversized-read guard is needed
 				# on top of hash_fileobj here.
-				actual_hash = hash_fileobj(cast(io.BufferedIOBase, fileobj), FileHashAlgorithm.BLAKE3, total_size=entry["size"])
+				source = cast(io.BufferedIOBase, fileobj)
+				if extract_all or name.startswith(OPSI_ARCHIVE_NAME_PREFIX):
+					with open(extract_dir / name, "xb") as sink:
+						actual_hash = hash_fileobj(
+							cast(io.BufferedIOBase, _TeeReader(source, cast(io.BufferedIOBase, sink))),
+							FileHashAlgorithm.BLAKE3,
+							total_size=entry["size"],
+						)
+				else:
+					actual_hash = hash_fileobj(source, FileHashAlgorithm.BLAKE3, total_size=entry["size"])
 				if actual_hash != entry["hash"]:
 					return failed(f"Hash mismatch for '{name}'")
 
 			# The archive OPSI is verified now, so its metadata can be trusted
-			if reason := _check_package_identity(package_archive, data["package"]):
+			reason, opsi_package = _check_package_identity(extract_dir, data["package"], temp_dir)
+			if reason:
 				return failed(reason)
 
-			return PackageVerificationResult(valid=True, mode=mode, signed_by=verification.signed_by, signers=signers)
+			result = PackageVerificationResult(valid=True, mode=mode, signed_by=verification.signed_by, signers=signers)
+			return result, opsi_package
 	except (tarfile.TarError, json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError) as err:
 		return failed(f"Could not verify package: {err}")
+
+
+def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> PackageVerificationResult:
+	"""
+	Verify the signature of a package archive with the 8-step procedure of the signing spec.
+
+	The full check always runs regardless of the mode. `trust_store.mode` only tells the CALLER
+	what to do with a failing result (reject or warn and continue), see `open_package_archive` for
+	a function that applies the mode. Only with mode "off" the verification is skipped.
+
+	After the archives are verified, the signed package identity is compared with the metadata of
+	the archive OPSI. Nothing is unpacked, only the archives OPSI are written to a temporary directory.
+	"""
+	if trust_store.mode == "off":
+		return PackageVerificationResult(valid=True, mode="off", reason="Verification disabled")
+	with TempDir() as extract_dir:
+		result, _ = _verify_package(package_archive, trust_store, Path(extract_dir), extract_all=False)
+	return result

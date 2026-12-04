@@ -31,11 +31,13 @@ from opsi.logging import LOG_WARNING
 from opsi.opsi.package import (
 	OpsiPackage,
 	PackageDependency,
+	PackageVerificationError,
 	add_signature_to_package,
 	create_package_content_file,
 	create_package_md5_file,
 	create_package_zsync_file,
 	create_product_dependencies,
+	open_package_archive,
 	package_data_from_archive,
 	parse_package_content_file,
 	read_package_signature_file,
@@ -1650,3 +1652,78 @@ def test_add_signature_to_package_rejects_key_that_does_not_belong_to_the_certif
 	signature_doc = read_package_signature_file(archive)
 	assert signature_doc is not None
 	assert len(signature_doc["signatures"]) == 1
+
+
+def _directory_is_empty(directory: Path) -> bool:
+	return not any(directory.iterdir())
+
+
+@pytest.mark.linux
+def test_open_package_archive_verifies_and_extracts_the_verified_data(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	temp_dir = tmp_path / "temp"
+	temp_dir.mkdir()
+	destination = tmp_path / "destination"
+
+	with open_package_archive(archive, signing_pki.trust_store, temp_dir=temp_dir) as package:
+		assert package.verification is not None
+		assert package.verification.valid
+		assert package.opsi_package.product.id == "localboot_new"
+		# Changing the file after the verification does not change what is unpacked
+		_rewrite_archive(archive, replace={"OPSI.tar.zstd": b"changed"})
+		package.extract(destination)
+
+	assert list((destination / "OPSI").glob("control*"))
+	assert _directory_is_empty(temp_dir)
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("tamper", ["unsigned", "modified", "identity"])
+def test_open_package_archive_raises_before_unpacking_in_enforce_mode(tmp_path: Path, signing_pki: SigningPki, tamper: str) -> None:
+	archive = _unsigned_archive(tmp_path)
+	if tamper == "modified":
+		archive = _signed_archive(tmp_path, signing_pki)
+		_write_members(
+			archive, [(m, b"x" * len(content) if m.name == "CLIENT_DATA.tar.zstd" else content) for m, content in _read_members(archive)]
+		)
+	elif tamper == "identity":
+		_sign_data(
+			archive, signing_pki, _data_with(archive, package={"product_id": "other", "product_version": "1", "package_version": "1"})
+		)
+	temp_dir = tmp_path / "temp"
+	temp_dir.mkdir()
+
+	with pytest.raises(PackageVerificationError) as err, open_package_archive(archive, signing_pki.trust_store, temp_dir=temp_dir):
+		pass
+
+	assert not err.value.result.valid
+	assert _directory_is_empty(temp_dir)
+
+
+@pytest.mark.linux
+def test_open_package_archive_warns_in_warn_mode_and_still_opens_the_package(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	destination = tmp_path / "destination"
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream, open_package_archive(archive, TrustStore(mode="warn")) as package:
+		package.extract(destination)
+
+	assert package.verification is not None
+	assert not package.verification.valid
+	assert "OPSI_SIGNATURE.json is missing" in stream.getvalue()
+	assert package.opsi_package.product.id == "localboot_new"
+	assert (destination / "CLIENT_DATA").is_dir()
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("trust_store", [None, TrustStore(mode="off")], ids=["no-trust-store", "off"])
+def test_open_package_archive_does_not_verify_without_trust_store_or_in_mode_off(tmp_path: Path, trust_store: TrustStore | None) -> None:
+	archive = _unsigned_archive(tmp_path)
+	destination = tmp_path / "destination"
+
+	with open_package_archive(archive, trust_store) as package:
+		package.extract(destination, new_product_id="new_id")
+
+	assert package.verification is None
+	assert (destination / "OPSI").is_dir()
+	assert "new_id" in next((destination / "OPSI").glob("control*")).read_text(encoding="utf-8")
