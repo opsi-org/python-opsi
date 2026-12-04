@@ -3,20 +3,13 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
-import io
 import json
-import tarfile
-import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import tomlkit
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 
 from opsi.archive import (
 	ArchiveCompression,
@@ -27,8 +20,6 @@ from opsi.archive import (
 	extract_archive,
 	get_archive_files,
 )
-from opsi.crypt.hash import FileHashAlgorithm, hash_fileobj
-from opsi.crypt.ssl import REQUIRED_CURVE, SIGNATURE_HASH_ALGORITHM
 from opsi.logging import get_logger
 from opsi.opsi.package._control_file_handling import (
 	create_package_dependencies,
@@ -48,52 +39,10 @@ from opsi.opsi.package._icon import (
 	read_icon_file,
 )
 from opsi.opsi.package._legacy_control_file import LegacyControlFile
+from opsi.opsi.package._signing import OPSI_SIGNATURE_FILENAME
 from opsi.opsi.service.model.object import NetbootProduct, Product, ProductDependency, ProductIcon, ProductProperty
-from opsi.serialization import json_encode
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
-
-# Package signing (opsi.opsi.package._signing): the hash/size manifest signed as
-# OPSI_SIGNATURE.json, see OpsiPackage.build_signature_data()/sign_package_archive().
-SIGNATURE_SCHEMA_VERSION = 1
-SIGNATURE_DATA_TYPE_OPSI_PACKAGE = "opsi-package"
-OPSI_SIGNATURE_FILENAME = "OPSI_SIGNATURE.json"
-# Wire-format value stored in OPSI_SIGNATURE.json's hash_algorithm field - deliberately its
-# own constant, not FileHashAlgorithm.BLAKE3.value ("blake3"): the signed wire format's casing
-# must stay fixed regardless of that enum's own representation.
-ARCHIVE_HASH_ALGORITHM_NAME = "BLAKE3"
-# Anti-DoS limits for reading the signature file and the outer archive.
-MAX_SIGNATURE_FILE_SIZE = 1024 * 1024  # 1 MiB
-MAX_SIGNATURE_ARCHIVE_ENTRIES = 1000
-
-
-@dataclass(slots=True, kw_only=True)
-class PackageArchiveEntry:
-	name: str
-	size: int
-	hash: str
-	hash_algorithm: str = ARCHIVE_HASH_ALGORITHM_NAME
-
-	def to_dict(self) -> dict:
-		return {"name": self.name, "size": self.size, "hash": self.hash, "hash_algorithm": self.hash_algorithm}
-
-
-@dataclass(slots=True, kw_only=True)
-class PackageSignatureData:
-	schema_version: int = SIGNATURE_SCHEMA_VERSION
-	type: str = SIGNATURE_DATA_TYPE_OPSI_PACKAGE
-	package: dict[str, str]
-	archives: list[PackageArchiveEntry]
-	creation_date: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-
-	def to_dict(self) -> dict:
-		return {
-			"schema_version": self.schema_version,
-			"type": self.type,
-			"package": self.package,
-			"archives": [a.to_dict() for a in sorted(self.archives, key=lambda a: a.name)],
-			"creation_date": self.creation_date,
-		}
 
 
 class PackageDirType(StrEnum):
@@ -110,11 +59,11 @@ class PackageDirType(StrEnum):
 
 
 # Directory types containing payload data. Empty directories of these types are not packaged.
-PACKAGE_DATA_DIR_TYPES = (PackageDirType.CLIENT_DATA, PackageDirType.SERVER_DATA, PackageDirType.BOOT)
+DATA_DIR_TYPES = (PackageDirType.CLIENT_DATA, PackageDirType.SERVER_DATA, PackageDirType.BOOT)
 # Directory types for which no custom variants (<type>.<custom>) exist.
-PACKAGE_NON_CUSTOMIZABLE_DIR_TYPES = (PackageDirType.BOOT,)
+NON_CUSTOMIZABLE_DIR_TYPES = (PackageDirType.BOOT,)
 # Directory types which are only allowed for specific product types.
-PACKAGE_NETBOOT_ONLY_DIR_TYPES = (PackageDirType.BOOT,)
+NETBOOT_ONLY_DIR_TYPES = (PackageDirType.BOOT,)
 
 
 logger = get_logger("opsi")
@@ -187,7 +136,7 @@ class OpsiPackage:
 			# BOOT has no custom variants and is extracted to its own directory.
 			# If data is extracted into the same folder custom archive has precedence.
 			for archive in sorted(temp_dir.iterdir(), key=lambda a: len(a.name.split("."))):
-				if archive.name == "OPSI_SIGNATURE.json":  # signature file, not an archive to extract
+				if archive.name == OPSI_SIGNATURE_FILENAME:  # signature file, not an archive to extract
 					continue
 				folder_name = archive.name
 				if custom_separated:
@@ -208,87 +157,6 @@ class OpsiPackage:
 			for product_icon in self.product_icons:
 				product_icon.setProductId(new_product_id)
 			self.generate_control_file(control_file)
-
-	def build_signature_data(self, package_archive: Path) -> PackageSignatureData:
-		"""
-		Package signing: hashes every top-level member of the already-built outer
-		package tar (the raw archive blobs - OPSI.tar.*, CLIENT_DATA.tar.*, etc. - not their
-		extracted contents, and not the outer tar as a whole, by design: this keeps
-		the signature independent of tar header/ordering/padding details).
-		"""
-		entries: list[PackageArchiveEntry] = []
-		with tarfile.open(package_archive, "r:") as tar:
-			# Exclude any pre-existing OPSI_SIGNATURE.json - re-signing an already-signed
-			# package must not treat the old signature file itself as a protected top-level
-			# archive to hash and include in the new manifest, since it gets dropped/replaced
-			# below and would never match again.
-			members = [m for m in tar.getmembers() if m.isfile() and m.name != OPSI_SIGNATURE_FILENAME]
-			if len(members) > MAX_SIGNATURE_ARCHIVE_ENTRIES:
-				raise RuntimeError(f"Package has {len(members)} top-level archives, exceeding the limit of {MAX_SIGNATURE_ARCHIVE_ENTRIES}")
-			for member in members:
-				fileobj = tar.extractfile(member)
-				if fileobj is None:
-					continue
-				# tarfile.extractfile()'s stub return type (IO[bytes]) is looser than what it
-				# actually returns (a BufferedIOBase subclass, confirmed directly against the
-				# real runtime object) - hash_fileobj needs readinto(), which IO[bytes] doesn't
-				# declare but the real object has.
-				entries.append(
-					PackageArchiveEntry(
-						name=member.name,
-						size=member.size,
-						hash=hash_fileobj(cast(io.BufferedIOBase, fileobj), FileHashAlgorithm.BLAKE3, total_size=member.size),
-					)
-				)
-
-		return PackageSignatureData(
-			package={"id": self.product.id, "productVersion": self.product.productVersion, "packageVersion": self.product.packageVersion},
-			archives=entries,
-		)
-
-	def sign_package_archive(self, package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[x509.Certificate]) -> None:
-		"""
-		Package signing: signs an already-built .opsi package in place - computes the
-		manifest, signs it, and rewrites the outer tar with OPSI_SIGNATURE.json as the first
-		member followed by every original member unchanged (same bytes, same names), matching
-		the required order (signature file first, then OPSI.tar.*, then the rest in any
-		order; this preserves whatever order was already there for the rest).
-		"""
-		if not isinstance(private_key, EllipticCurvePrivateKey) or not isinstance(private_key.curve, REQUIRED_CURVE):
-			raise TypeError("Only ECDSA with curve P-256 (secp256r1) is accepted for package signing")
-
-		signature_data = self.build_signature_data(package_archive)
-		canonical = json_encode(signature_data.to_dict(), canonical=True)
-		signature = private_key.sign(canonical, ec.ECDSA(SIGNATURE_HASH_ALGORITHM()))
-
-		signature_doc = {
-			"data": signature_data.to_dict(),
-			"signatures": [
-				{
-					"signature": signature.hex(),
-					"certificates": [cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in cert_chain],
-				}
-			],
-		}
-		signature_bytes = json.dumps(signature_doc, indent=2).encode("utf-8")
-		if len(signature_bytes) > MAX_SIGNATURE_FILE_SIZE:
-			raise RuntimeError(f"OPSI_SIGNATURE.json is {len(signature_bytes)} bytes, exceeding the {MAX_SIGNATURE_FILE_SIZE} byte limit")
-
-		tmp_archive = package_archive.with_suffix(package_archive.suffix + ".signing-tmp")
-		with tarfile.open(package_archive, "r:") as src, tarfile.open(tmp_archive, "w:") as dst:
-			sig_info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
-			sig_info.size = len(signature_bytes)
-			sig_info.mtime = int(time.time())
-			dst.addfile(sig_info, fileobj=io.BytesIO(signature_bytes))
-
-			for member in src.getmembers():
-				if member.name == OPSI_SIGNATURE_FILENAME:
-					continue  # re-signing: drop the old signature file, we just wrote a new one
-				fileobj = src.extractfile(member) if member.isfile() else None
-				dst.addfile(member, fileobj=fileobj)
-
-		tmp_archive.replace(package_archive)
-		logger.notice("Signed package '%s' (%d archives)", package_archive, len(signature_data.archives))
 
 	def from_package_archive(self, package_archive: Path) -> None:
 		with TempDir(base_dir=self.temp_dir) as temp_dir:
@@ -504,7 +372,7 @@ class OpsiPackage:
 		for extension in (f".{custom_name}", ""):
 			possible_control_dirs.append(f"OPSI{extension}")
 			for dir_type in PackageDirType:
-				if extension and dir_type in PACKAGE_NON_CUSTOMIZABLE_DIR_TYPES:
+				if extension and dir_type in NON_CUSTOMIZABLE_DIR_TYPES:
 					continue
 				dir_path = base_dir / f"{dir_type}{extension}"
 				if dir_path.is_dir():
@@ -598,10 +466,10 @@ class OpsiPackage:
 				archive_files = list(get_archive_files(dir_path, follow_symlinks=not dereference))
 				# An empty directory is reported as a single entry for the directory itself
 				is_empty = all(f.archive_path.as_posix() == "/" for f in archive_files)
-				if is_empty and dir_type in PACKAGE_DATA_DIR_TYPES:
+				if is_empty and dir_type in DATA_DIR_TYPES:
 					logger.debug("Skipping empty dir '%s'", dir_path)
 					continue
-				if not is_empty and dir_type in PACKAGE_NETBOOT_ONLY_DIR_TYPES and not isinstance(self.product, NetbootProduct):
+				if not is_empty and dir_type in NETBOOT_ONLY_DIR_TYPES and not isinstance(self.product, NetbootProduct):
 					raise ValueError(
 						f"Directory '{dir_path.name}' is only allowed for netboot products, but product type is '{self.product.getType()}'."
 					)

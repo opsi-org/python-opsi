@@ -4,157 +4,205 @@
 # License: AGPL-3.0-only
 
 """
-opsi package signing: trust store and verification of OPSI_SIGNATURE.json.
+Signing and verification of opsi packages (OPSI_SIGNATURE.json).
 
-Implements the scheme from the opsi-spec repository (features/packages/signing-*.md):
-- Signing key/algorithm: ECDSA with curve P-256 (secp256r1), SHA-256. No other algorithm is accepted.
-- Archive content hash: BLAKE3.
-- The signed `data` object is canonicalized per RFC 8785 (JSON Canonicalization Scheme) before signing.
+Implements the package specific part of the scheme from the opsi-spec repository (features/packages/signing-*.md):
+- The archive content hash is BLAKE3.
 - OPSI_SIGNATURE.json is a top-level member of the outer package tar, written first.
 - Verification happens once, server-side, at install/import time. Clients never verify anything (by design).
 
-Signing itself (OpsiPackage.sign_package_archive()/build_signature_data()) lives on the
-OpsiPackage class in _package.py - those need self.product's identity. Certificate/CSR
-creation and generic cert utilities live in opsi.crypt.ssl, alongside the existing TLS CA
-code. JSON canonicalization lives in opsi.serialization.json_encode(canonical=True). This
-module keeps only what's genuinely package-signing *policy*: the trust store and the
-verification procedure that reads it.
-
-Deliberately NOT implemented here, matching the stated scope of the scheme:
-- CRL/OCSP (revocation is a fingerprint list only, see TrustStore.revoked_fingerprints)
-- RFC 3161 timestamping
-- rollback protection
-- any client-side check
+Signatures, certificate chains and the trust store are independent of the signed object and live in `opsi.crypt.signing`.
+All operations here work on the outer package tar and are plain functions: signing takes the
+Product whose identity is signed, verification needs no OpsiPackage and extracts nothing.
 """
 
 from __future__ import annotations
 
-import datetime
 import io
 import json
 import tarfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, cast
-
-import tomlkit
-from cryptography import x509
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
+from typing import TYPE_CHECKING, cast
 
 from opsi.crypt.hash import FileHashAlgorithm, hash_fileobj
-from opsi.crypt.ssl import SIGNATURE_HASH_ALGORITHM, cert_fingerprint_sha256, format_signer_subject, require_ec_p256
-from opsi.logging import get_logger
-from opsi.opsi.package._package import (
-	ARCHIVE_HASH_ALGORITHM_NAME,
-	MAX_SIGNATURE_FILE_SIZE,
-	OPSI_SIGNATURE_FILENAME,
-	SIGNATURE_DATA_TYPE_OPSI_PACKAGE,
-	SIGNATURE_SCHEMA_VERSION,
+from opsi.crypt.signing._signing import (
+	EKU_OPSI_PACKAGE,
+	SIGNING_SCHEMA_VERSION,
+	SignerInfo,
+	add_signature_to_document,
+	create_signature_document,
+	verify_signature_document,
 )
-from opsi.serialization import json_encode
+from opsi.crypt.signing._trust import SigningError, SigningVerifyMode, TrustStore
+from opsi.logging import get_logger
+
+if TYPE_CHECKING:
+	from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
+	from cryptography.x509 import Certificate
+
+	from opsi.opsi.service.model.object import Product
 
 logger = get_logger("opsi.opsi.package._signing")
 
-EKU_OPSI_PACKAGE = x509.ObjectIdentifier("1.3.6.1.4.1.99999.1.1")  # TODO: replace with uib's real assigned OID arc
-
-SigningVerifyMode = Literal["off", "warn", "enforce"]
-
-
-class PackageSigningError(Exception):
-	pass
-
-
-class PackageVerificationError(PackageSigningError):
-	pass
-
-
-# --- trust store (trust.toml) ---------------------------------------------------------------
+SIGNATURE_DATA_TYPE_OPSI_PACKAGE = "opsi-package"
+OPSI_SIGNATURE_FILENAME = "OPSI_SIGNATURE.json"
+# Wire-format value stored in OPSI_SIGNATURE.json's hash_algorithm field - deliberately its
+# own constant, not FileHashAlgorithm.BLAKE3.value ("blake3"): the signed wire format's casing
+# must stay fixed regardless of that enum's own representation.
+PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME = "BLAKE3"
+# Anti-DoS limits for reading the signature file and the outer archive.
+OPSI_SIGNATURE_MAX_FILE_SIZE = 1024 * 1024  # 1 MiB
+OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES = 1000
 
 
 @dataclass(slots=True, kw_only=True)
-class TrustStore:
-	mode: SigningVerifyMode = "warn"
-	trusted_roots: list[x509.Certificate] = field(default_factory=list)
-	revoked_fingerprints: set[str] = field(default_factory=set)
+class PackageArchiveEntry:
+	"""Name, size and hash of one top-level archive of a package, as stored in the signature."""
 
-	def is_revoked(self, cert: x509.Certificate) -> bool:
-		return cert_fingerprint_sha256(cert) in self.revoked_fingerprints
+	name: str
+	size: int
+	hash: str
+	hash_algorithm: str = PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME
 
-
-def load_trust_store(*toml_paths: Path) -> TrustStore:
-	"""
-	Loads and merges one or more trust.toml files per the spec: pass the uib-shipped path first,
-	then the admin-managed local path. `mode` and `uib_anchor` only take effect from the LAST
-	file that sets them (these settings apply only from the administrator's file).
-	`uib_anchor = false` disables anchors from the FIRST (shipped) path specifically.
-	Anchors and revoked fingerprints from every file are merged regardless of order.
-	Expected shape per file:
-	    mode = "warn"                     # "off" | "warn" | "enforce" - admin file only
-	    uib_anchor = true                 # false disables the shipped anchor - admin file only
-	    [[anchor]]
-	    name = "my-vendor"
-	    file = "my-vendor-root.pem"       # resolved relative to this trust.toml
-	    [revoked]
-	    fingerprints = ["<sha256 hex>", ...]
-	"""
-	store = TrustStore()
-	uib_anchor_enabled = True
-	anchor_batches: list[list[x509.Certificate]] = []
-	for toml_path in toml_paths:
-		if not toml_path.exists():
-			anchor_batches.append([])
-			continue
-		doc = tomlkit.loads(toml_path.read_text(encoding="utf-8")).unwrap()
-		if "mode" in doc:
-			if doc["mode"] not in ("off", "warn", "enforce"):
-				raise PackageSigningError(f"Invalid mode '{doc['mode']}' in {toml_path}")
-			store.mode = doc["mode"]
-		if "uib_anchor" in doc:
-			uib_anchor_enabled = bool(doc["uib_anchor"])
-		batch = []
-		for anchor in doc.get("anchor", []):
-			anchor_file = toml_path.parent / anchor["file"]
-			batch.append(x509.load_pem_x509_certificate(anchor_file.read_bytes()))
-		anchor_batches.append(batch)
-		for fingerprint in doc.get("revoked", {}).get("fingerprints", []):
-			store.revoked_fingerprints.add(fingerprint.lower())
-	if anchor_batches and not uib_anchor_enabled:
-		anchor_batches[0] = []
-	for batch in anchor_batches:
-		store.trusted_roots.extend(batch)
-	return store
+	def to_dict(self) -> dict:
+		return {"name": self.name, "size": self.size, "hash": self.hash, "hash_algorithm": self.hash_algorithm}
 
 
-# --- re-signing / signature file I/O -------------------------------------------------------
-# Pure archive-level operations, used standalone (e.g. opsi-cli peeking at an existing
-# signature before deciding whether to construct an OpsiPackage at all) - not methods.
+@dataclass(slots=True, kw_only=True)
+class PackageSignatureData:
+	"""The signed `data` object of OPSI_SIGNATURE.json."""
 
+	schema_version: int = SIGNING_SCHEMA_VERSION
+	type: str = SIGNATURE_DATA_TYPE_OPSI_PACKAGE
+	package: dict[str, str]
+	archives: list[PackageArchiveEntry]
+	creation_date: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
-def add_signature_to_package(package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[x509.Certificate]) -> None:
-	"""
-	Re-sign: add an additional signature (e.g. a new key, alongside an existing one from an
-	old key during rotation) without rebuilding the manifest - the `signatures` array
-	supports several entries, valid if at least one verifies.
-	"""
-	existing = read_package_signature_file(package_archive)
-	if existing is None:
-		raise PackageSigningError("Package is not signed yet; use OpsiPackage.sign_package_archive() for the first signature")
-	canonical = json_encode(existing["data"], canonical=True)
-	signature = private_key.sign(canonical, ec.ECDSA(SIGNATURE_HASH_ALGORITHM()))
-	existing["signatures"].append(
-		{
-			"signature": signature.hex(),
-			"certificates": [cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in cert_chain],
+	def to_dict(self) -> dict:
+		return {
+			"schema_version": self.schema_version,
+			"type": self.type,
+			"package": self.package,
+			"archives": [a.to_dict() for a in sorted(self.archives, key=lambda a: a.name)],
+			"creation_date": self.creation_date,
 		}
+
+
+@dataclass(slots=True, kw_only=True)
+class PackageVerificationResult:
+	"""
+	Result of `verify_package_archive`.
+
+	Attributes
+	----------
+	valid : bool
+		`True` if the package is completely verified (or the verification is switched off).
+	mode : SigningVerifyMode
+		The mode of the trust store. It is up to the caller to decide what to do with a failed verification.
+	reason : str
+		Why the verification failed. Empty if valid.
+	signed_by : str | None
+		Identity of the first signer with a completely verified signature.
+	signers : list[SignerInfo]
+		Result for every signature entry.
+	"""
+
+	valid: bool
+	mode: SigningVerifyMode
+	reason: str = ""
+	signed_by: str | None = None
+	signers: list[SignerInfo] = field(default_factory=list)
+
+
+def build_package_signature_data(product: Product, package_archive: Path) -> PackageSignatureData:
+	"""
+	Hash every top-level member of the already-built outer package tar.
+
+	The raw archive blobs (OPSI.tar.*, CLIENT_DATA.tar.*, etc.) are hashed, not their extracted
+	contents and not the outer tar as a whole. This keeps the signature independent of tar
+	header, ordering and padding details. An existing OPSI_SIGNATURE.json is not included.
+
+	Raises
+	------
+	RuntimeError
+		If the package has more than `OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES` top-level archives.
+	"""
+	entries: list[PackageArchiveEntry] = []
+	with tarfile.open(package_archive, "r:") as tar:
+		# Re-signing an already-signed package must not hash the old signature file: it gets
+		# replaced and would never match again.
+		members = [m for m in tar.getmembers() if m.isfile() and m.name != OPSI_SIGNATURE_FILENAME]
+		if len(members) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES:
+			raise RuntimeError(
+				f"Package has {len(members)} top-level archives, exceeding the limit of {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES}"
+			)
+		for member in members:
+			fileobj = tar.extractfile(member)
+			if fileobj is None:
+				continue
+			# tarfile.extractfile()'s stub return type (IO[bytes]) is looser than what it
+			# actually returns (a BufferedIOBase subclass, confirmed directly against the
+			# real runtime object) - hash_fileobj needs readinto(), which IO[bytes] doesn't
+			# declare but the real object has.
+			entries.append(
+				PackageArchiveEntry(
+					name=member.name,
+					size=member.size,
+					hash=hash_fileobj(cast(io.BufferedIOBase, fileobj), FileHashAlgorithm.BLAKE3, total_size=member.size),
+				)
+			)
+
+	return PackageSignatureData(
+		package={"id": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion},
+		archives=entries,
 	)
-	_replace_signature_file(package_archive, existing)
+
+
+def sign_package_archive(
+	product: Product, package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]
+) -> None:
+	"""
+	Sign an already-built .opsi package in place.
+
+	Computes the manifest, signs it and rewrites the outer tar with OPSI_SIGNATURE.json as the
+	first member, followed by every original member unchanged (same bytes, same names). This
+	matches the required order (signature file first, then OPSI.tar.*, then the rest in any
+	order; the order of the rest is preserved). An existing signature is replaced.
+
+	Raises
+	------
+	TypeError
+		If the key is not an ECDSA P-256 key.
+	"""
+	signature_data = build_package_signature_data(product, package_archive)
+	signature_doc = create_signature_document(signature_data.to_dict(), private_key, cert_chain)
+	_replace_signature_file(package_archive, signature_doc)
+	logger.notice("Signed package '%s' (%d archives)", package_archive, len(signature_data.archives))
+
+
+def add_signature_to_package(package_archive: Path, private_key: EllipticCurvePrivateKey, cert_chain: list[Certificate]) -> None:
+	"""
+	Add a further signature to an already signed package without rebuilding the manifest.
+
+	This allows several signers, for example a new key next to an old one during key rotation.
+	The package is valid if at least one signature verifies.
+
+	Raises
+	------
+	SigningError
+		If the package is not signed yet.
+	"""
+	signature_doc = read_package_signature_file(package_archive)
+	if signature_doc is None:
+		raise SigningError("Package is not signed yet; use sign_package_archive() for the first signature")
+	add_signature_to_document(signature_doc, private_key, cert_chain)
+	_replace_signature_file(package_archive, signature_doc)
 
 
 def read_package_signature_file(package_archive: Path) -> dict | None:
+	"""Return the parsed OPSI_SIGNATURE.json of the package, or `None` if the package is not signed."""
 	with tarfile.open(package_archive, "r:") as tar:
 		try:
 			member = tar.getmember(OPSI_SIGNATURE_FILENAME)
@@ -168,6 +216,10 @@ def read_package_signature_file(package_archive: Path) -> dict | None:
 
 def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
 	signature_bytes = json.dumps(signature_doc, indent=2).encode("utf-8")
+	if len(signature_bytes) > OPSI_SIGNATURE_MAX_FILE_SIZE:
+		raise RuntimeError(
+			f"{OPSI_SIGNATURE_FILENAME} is {len(signature_bytes)} bytes, exceeding the {OPSI_SIGNATURE_MAX_FILE_SIZE} byte limit"
+		)
 	tmp_archive = package_archive.with_suffix(package_archive.suffix + ".signing-tmp")
 	with tarfile.open(package_archive, "r:") as src, tarfile.open(tmp_archive, "w:") as dst:
 		sig_info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
@@ -182,208 +234,73 @@ def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
 	tmp_archive.replace(package_archive)
 
 
-# --- verification -----------------------------------------------------------------------------
-
-
-@dataclass(slots=True, kw_only=True)
-class PackageSignerInfo:
-	identity: str
-	valid: bool
-	reason: str = ""
-	not_valid_before: str = ""
-	not_valid_after: str = ""
-	expired: bool = False
-
-
-@dataclass(slots=True, kw_only=True)
-class PackageVerificationResult:
-	valid: bool
-	mode: SigningVerifyMode
-	reason: str = ""
-	signed_by: str | None = None
-	signers: list[PackageSignerInfo] = field(default_factory=list)
-
-
-def _build_and_check_chain(cert_chain: list[x509.Certificate], trust_store: TrustStore) -> tuple[bool, str]:
-	"""
-	Minimal chain validation: signer -> ... -> a cert whose issuer matches one of the trusted
-	roots, checking expiry and revocation (including intermediates) along the way, and
-	requiring the signer cert to carry the opsi-package EKU. At most 2 intermediates.
-	"""
-	if not cert_chain:
-		return False, "No certificate in signature"
-	if len(cert_chain) > 3:  # signer + up to 2 intermediates
-		return False, "Certificate chain too long (max 2 intermediates)"
-
-	now = datetime.datetime.now(datetime.UTC)
-	signer_cert = cert_chain[0]
-	require_ec_p256(signer_cert, "Signer certificate")
-
-	try:
-		eku = signer_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-	except x509.ExtensionNotFound:
-		return False, "Signer certificate has no Extended Key Usage extension"
-	if EKU_OPSI_PACKAGE not in eku:
-		return False, "Signer certificate is not authorized for opsi-package signing"
-
-	for cert in cert_chain:
-		if trust_store.is_revoked(cert):
-			return False, f"Certificate '{cert.subject.rfc4514_string()}' is revoked"
-		if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
-			return False, f"Certificate '{cert.subject.rfc4514_string()}' is not currently valid"
-
-	last = cert_chain[-1]
-	for root in trust_store.trusted_roots:
-		if last.issuer != root.subject:
-			continue
-		if trust_store.is_revoked(root):
-			return False, f"Certificate '{root.subject.rfc4514_string()}' is revoked"
-		root_public_key = root.public_key()
-		if not isinstance(root_public_key, EllipticCurvePublicKey):
-			continue
-		try:
-			root_public_key.verify(last.signature, last.tbs_certificate_bytes, ec.ECDSA(SIGNATURE_HASH_ALGORITHM()))
-			return True, ""
-		except InvalidSignature:
-			continue
-	return False, "Certificate chain does not lead to a trusted root"
-
-
 def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> PackageVerificationResult:
 	"""
-	The 8-step verification procedure of the signing spec. Always runs the full check regardless of mode;
-	`trust_store.mode` only decides what the CALLER does with a failing result (reject vs warn-
-	and-continue) - that policy choice belongs to the caller (e.g. opsiconfd's import step), not
-	to this function.
+	Verify the signature of a package archive with the 8-step procedure of the signing spec.
+
+	The full check always runs regardless of the mode. `trust_store.mode` only tells the CALLER
+	what to do with a failing result (reject or warn and continue). That policy belongs to the
+	caller (e.g. the import step of opsiconfd), not to this function. Only with mode "off" the
+	verification is skipped.
+
+	The check of the package identity against the control file of the OPSI archive is left to the
+	caller, this function only checks that the claimed identity is well-formed.
 	"""
-	if trust_store.mode == "off":
-		return PackageVerificationResult(valid=True, mode="off", reason="Verification disabled")
+	mode = trust_store.mode
+	if mode == "off":
+		return PackageVerificationResult(valid=True, mode=mode, reason="Verification disabled")
+
+	signers: list[SignerInfo] = []
+
+	def failed(reason: str) -> PackageVerificationResult:
+		return PackageVerificationResult(valid=False, mode=mode, reason=reason, signers=signers)
 
 	try:
 		with tarfile.open(package_archive, "r:") as tar:
 			members = tar.getmembers()
 			if not members or members[0].name != OPSI_SIGNATURE_FILENAME:
-				return PackageVerificationResult(
-					valid=False, mode=trust_store.mode, reason=f"{OPSI_SIGNATURE_FILENAME} is missing or not the first archive member"
-				)
+				return failed(f"{OPSI_SIGNATURE_FILENAME} is missing or not the first archive member")
 			sig_member = members[0]
-			if sig_member.size > MAX_SIGNATURE_FILE_SIZE:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason="OPSI_SIGNATURE.json exceeds the size limit")
+			if sig_member.size > OPSI_SIGNATURE_MAX_FILE_SIZE:
+				return failed(f"{OPSI_SIGNATURE_FILENAME} exceeds the size limit")
 			fileobj = tar.extractfile(sig_member)
 			if fileobj is None:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason="Could not read OPSI_SIGNATURE.json")
-			raw = fileobj.read(MAX_SIGNATURE_FILE_SIZE + 1)
-			if len(raw) > MAX_SIGNATURE_FILE_SIZE:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason="OPSI_SIGNATURE.json exceeds the size limit")
+				return failed(f"Could not read {OPSI_SIGNATURE_FILENAME}")
+			raw = fileobj.read(OPSI_SIGNATURE_MAX_FILE_SIZE + 1)
+			if len(raw) > OPSI_SIGNATURE_MAX_FILE_SIZE:
+				return failed(f"{OPSI_SIGNATURE_FILENAME} exceeds the size limit")
 			signature_doc = json.loads(raw.decode("utf-8"))
 
-			data = signature_doc.get("data")
-			signatures = signature_doc.get("signatures")
-			if not isinstance(data, dict) or not isinstance(signatures, list) or not signatures:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason="Malformed OPSI_SIGNATURE.json")
-			if data.get("schema_version") != SIGNATURE_SCHEMA_VERSION:
-				return PackageVerificationResult(
-					valid=False, mode=trust_store.mode, reason=f"Unknown schema_version {data.get('schema_version')!r}"
-				)
-			if data.get("type") != SIGNATURE_DATA_TYPE_OPSI_PACKAGE:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=f"Unknown data.type {data.get('type')!r}")
-			for entry in data.get("archives", []):
-				if entry.get("hash_algorithm") != ARCHIVE_HASH_ALGORITHM_NAME:
-					return PackageVerificationResult(
-						valid=False, mode=trust_store.mode, reason=f"Unknown hash_algorithm {entry.get('hash_algorithm')!r}"
-					)
+			verification = verify_signature_document(
+				signature_doc, trust_store, data_type=SIGNATURE_DATA_TYPE_OPSI_PACKAGE, required_eku=EKU_OPSI_PACKAGE
+			)
+			signers.extend(verification.signers)
+			if not verification.valid:
+				return failed(verification.reason)
 
-			canonical = json_encode(data, canonical=True)
-			now = datetime.datetime.now(datetime.UTC)
-			signed_by = None
-			chain_ok = False
-			chain_reason = "No valid signature found"
-			signer_infos: list[PackageSignerInfo] = []
-			# Every signature entry is evaluated (not just the first that passes) so verify can
-			# report every signer that ever signed this package, not only the winning one -
-			# the `signatures` array is valid overall if at least one entry verifies.
-			for sig_entry in signatures:
-				try:
-					sig_bytes = bytes.fromhex(sig_entry["signature"])
-					cert_chain = [x509.load_pem_x509_certificate(pem.encode("ascii")) for pem in sig_entry["certificates"]]
-				except Exception as err:
-					logger.warning("Skipping malformed signature entry: %s", err)
-					continue
-				signer_cert = cert_chain[0]
-				identity = format_signer_subject(signer_cert)
-				not_before = signer_cert.not_valid_before_utc
-				not_after = signer_cert.not_valid_after_utc
-				expired = now < not_before or now > not_after
-				signer_public_key = signer_cert.public_key()
-				if not isinstance(signer_public_key, EllipticCurvePublicKey):
-					signer_infos.append(
-						PackageSignerInfo(
-							identity=identity,
-							valid=False,
-							reason="Signer certificate's key is not ECDSA P-256",
-							not_valid_before=not_before.isoformat(),
-							not_valid_after=not_after.isoformat(),
-							expired=expired,
-						)
-					)
-					continue
-				try:
-					signer_public_key.verify(sig_bytes, canonical, ec.ECDSA(SIGNATURE_HASH_ALGORITHM()))
-				except InvalidSignature:
-					signer_infos.append(
-						PackageSignerInfo(
-							identity=identity,
-							valid=False,
-							reason="Signature does not match package data",
-							not_valid_before=not_before.isoformat(),
-							not_valid_after=not_after.isoformat(),
-							expired=expired,
-						)
-					)
-					continue
-				ok, reason = _build_and_check_chain(cert_chain, trust_store)
-				signer_infos.append(
-					PackageSignerInfo(
-						identity=identity,
-						valid=ok,
-						reason="" if ok else reason,
-						not_valid_before=not_before.isoformat(),
-						not_valid_after=not_after.isoformat(),
-						expired=expired,
-					)
-				)
-				if ok:
-					if not chain_ok:
-						signed_by = identity
-					chain_ok = True
-				else:
-					chain_reason = reason
-			if not chain_ok:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=chain_reason, signers=signer_infos)
+			# From here on `data` is signed by a trusted signer.
+			data = signature_doc["data"]
+			for entry in data.get("archives", []):
+				if entry.get("hash_algorithm") != PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME:
+					return failed(f"Unknown hash_algorithm {entry.get('hash_algorithm')!r}")
 
 			# Reject any top-level member not listed in data.archives (and the dup-name case)
 			manifest_by_name = {entry["name"]: entry for entry in data.get("archives", [])}
 			seen_names: set[str] = set()
-			total_declared_size = 0
 			for member in members[1:]:
 				if not member.isfile():
 					continue
 				if member.name in seen_names:
-					return PackageVerificationResult(
-						valid=False, mode=trust_store.mode, reason=f"Duplicate top-level archive '{member.name}'"
-					)
+					return failed(f"Duplicate top-level archive '{member.name}'")
 				seen_names.add(member.name)
 				entry = manifest_by_name.get(member.name)
 				if entry is None:
-					return PackageVerificationResult(
-						valid=False, mode=trust_store.mode, reason=f"Unsigned top-level archive '{member.name}'"
-					)
+					return failed(f"Unsigned top-level archive '{member.name}'")
 				if member.size != entry["size"]:
-					return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=f"Size mismatch for '{member.name}'")
-				total_declared_size += entry["size"]
+					return failed(f"Size mismatch for '{member.name}'")
 
 			if set(manifest_by_name) - seen_names:
-				return PackageVerificationResult(valid=False, mode=trust_store.mode, reason="Signed archive missing from package")
+				return failed("Signed archive missing from package")
 
 			# OPSI.tar.* is checked first, per the spec; everything else follows in any order
 			ordered_names = sorted(seen_names, key=lambda n: (not n.startswith("OPSI.tar"), n))
@@ -392,24 +309,18 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 				entry = manifest_by_name[name]
 				fileobj = tar.extractfile(member)
 				if fileobj is None:
-					return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=f"Could not read '{name}'")
+					return failed(f"Could not read '{name}'")
 				# tarfile.extractfile() structurally caps reads at the member's declared size
-				# (confirmed directly - it's a hard property of the tar format, not something
-				# a crafted archive can exceed), and member.size == entry["size"] is already
+				# (a hard property of the tar format), and member.size == entry["size"] is already
 				# guaranteed by the check above, so no separate oversized-read guard is needed
 				# on top of hash_fileobj here.
 				actual_hash = hash_fileobj(cast(io.BufferedIOBase, fileobj), FileHashAlgorithm.BLAKE3, total_size=entry["size"])
 				if actual_hash != entry["hash"]:
-					return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=f"Hash mismatch for '{name}'")
+					return failed(f"Hash mismatch for '{name}'")
 
-			# Package identity check against the real OPSI archive's own control file is left to
-			# the caller (opsiconfd already parses control.toml elsewhere); this module only
-			# confirms the *claimed* identity is internally well-formed.
 			if not isinstance(data.get("package"), dict) or "id" not in data["package"]:
-				return PackageVerificationResult(
-					valid=False, mode=trust_store.mode, reason="Missing package identity in signature data", signers=signer_infos
-				)
+				return failed("Missing package identity in signature data")
 
-			return PackageVerificationResult(valid=True, mode=trust_store.mode, signed_by=signed_by, signers=signer_infos)
-	except (tarfile.TarError, json.JSONDecodeError, KeyError, ValueError) as err:
-		return PackageVerificationResult(valid=False, mode=trust_store.mode, reason=f"Could not verify package: {err}")
+			return PackageVerificationResult(valid=True, mode=mode, signed_by=verification.signed_by, signers=signers)
+	except (tarfile.TarError, json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError) as err:
+		return failed(f"Could not verify package: {err}")

@@ -12,7 +12,7 @@ from warnings import deprecated
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
 from cryptography.x509 import CertificateBuilder, CertificateSigningRequestBuilder
 
@@ -21,20 +21,6 @@ from opsi.logging import get_logger
 PRIVATE_KEY_CIPHER = "DES3"
 CA_KEY_BITS = 4096
 SERVER_KEY_BITS = 4096
-
-# Package signing (opsi.opsi.package._signing) uses a dedicated EC P-256 CA hierarchy,
-# independent of the RSA TLS CA above - see create_ca()/create_server_cert()'s path_length/
-# extended_key_usage/public_key parameters, added for that use case. Only this exact
-# algorithm/curve is accepted anywhere package signing is involved.
-REQUIRED_CURVE = ec.SECP256R1
-SIGNATURE_HASH_ALGORITHM = hashes.SHA256
-
-# uib's OID arc for package-signing purposes is not assigned yet (open point of the package signing spec).
-# Using a placeholder private-enterprise-number-style arc under a clearly marked TODO branch so
-# this is never mistaken for an officially registered value.
-OID_ARC_PLACEHOLDER = "1.3.6.1.4.1.99999.1"  # TODO: replace with uib's real assigned OID arc
-EKU_OPSI_PACKAGE = x509.ObjectIdentifier(f"{OID_ARC_PLACEHOLDER}.1")
-EKU_OPSI_REPOSITORY_METADATA = x509.ObjectIdentifier(f"{OID_ARC_PLACEHOLDER}.2")
 
 logger = get_logger("opsi")
 
@@ -363,10 +349,6 @@ def create_server_cert_signing_request(
 	return (builder.sign(key, hashes.SHA256()), key)
 
 
-def generate_ec_keypair() -> EllipticCurvePrivateKey:
-	return ec.generate_private_key(REQUIRED_CURVE())
-
-
 def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
 	return cert.fingerprint(hashes.SHA256()).hex().lower()
 
@@ -378,9 +360,3 @@ def format_signer_subject(cert: x509.Certificate) -> str:
 	two signers who only differ by email look identical at a glance.
 	"""
 	return cert.subject.rfc4514_string(attr_name_overrides={x509.NameOID.EMAIL_ADDRESS: "E"})
-
-
-def require_ec_p256(cert: x509.Certificate, context: str) -> None:
-	public_key = cert.public_key()
-	if not isinstance(public_key, EllipticCurvePublicKey) or not isinstance(public_key.curve, REQUIRED_CURVE):
-		raise TypeError(f"{context}: only ECDSA with curve P-256 is accepted, got {type(public_key)}")

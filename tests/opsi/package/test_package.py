@@ -23,24 +23,31 @@ from hypothesis.strategies import sampled_from
 
 from opsi.archive import ArchiveProgress, ArchiveProgressListener
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
-from opsi.crypt.ssl import create_ca, generate_ec_keypair
+from opsi.crypt.signing import generate_signing_keypair
+from opsi.crypt.signing._trust import SigningError, TrustStore
+from opsi.crypt.ssl import create_ca
 from opsi.logging import LOG_WARNING
 from opsi.opsi.package import (
 	OpsiPackage,
 	PackageDependency,
+	add_signature_to_package,
 	create_package_content_file,
 	create_package_md5_file,
 	create_package_zsync_file,
 	create_product_dependencies,
 	package_data_from_archive,
 	parse_package_content_file,
+	read_package_signature_file,
+	sign_package_archive,
+	verify_package_archive,
 )
 from opsi.opsi.package._associated_files import PackageContentFileEntry, PackageContentFileEntryType
-from opsi.opsi.package._package import ARCHIVE_HASH_ALGORITHM_NAME, OPSI_SIGNATURE_FILENAME
+from opsi.opsi.package._signing import OPSI_SIGNATURE_FILENAME, PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME, build_package_signature_data
 from opsi.opsi.service.model.object import NetbootProduct
 from opsi.serialization import json_encode
 from opsi.system.file.temp import TempDir
 from opsi.testing.helper import log_stream
+from tests.conftest import SigningPki
 
 TEST_DATA = Path("tests") / "data" / "opsipackage"
 LEGACY_CHANGELOG = """localboot_new (42.0-1337) testing; urgency=low
@@ -1138,7 +1145,7 @@ def test_package_data_from_archive() -> None:
 
 
 def _signer_cert_and_key() -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
-	key = generate_ec_keypair()
+	key = generate_signing_keypair()
 	cert, _ = create_ca(subject={"CN": "test signer"}, valid_days=1, key=key)
 	return cert, key
 
@@ -1149,7 +1156,7 @@ def test_build_signature_data(tmp_path: Path) -> None:
 	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
 	package = OpsiPackage(archive)
 
-	signature_data = package.build_signature_data(archive)
+	signature_data = build_package_signature_data(package.product, archive)
 
 	assert signature_data.schema_version == 1
 	assert signature_data.type == "opsi-package"
@@ -1164,7 +1171,7 @@ def test_build_signature_data(tmp_path: Path) -> None:
 	with tarfile.open(archive, "r:") as tar:
 		file_members = [m for m in tar.getmembers() if m.isfile()]
 	assert {e.name for e in signature_data.archives} == {m.name for m in file_members}
-	assert all(e.hash_algorithm == ARCHIVE_HASH_ALGORITHM_NAME for e in signature_data.archives)
+	assert all(e.hash_algorithm == PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME for e in signature_data.archives)
 
 	# Independently re-hash every member and compare against what build_signature_data produced
 	with tarfile.open(archive, "r:") as tar:
@@ -1197,7 +1204,7 @@ def test_build_signature_data_excludes_existing_signature_file(tmp_path: Path) -
 			dst.addfile(member, fileobj=fileobj)
 
 	package = OpsiPackage(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi")
-	signature_data = package.build_signature_data(signed_archive)
+	signature_data = build_package_signature_data(package.product, signed_archive)
 
 	assert OPSI_SIGNATURE_FILENAME not in {e.name for e in signature_data.archives}
 
@@ -1212,7 +1219,7 @@ def test_sign_package_archive(tmp_path: Path) -> None:
 	with tarfile.open(archive, "r:") as tar:
 		members_before = {m.name: m.size for m in tar.getmembers() if m.isfile()}
 
-	package.sign_package_archive(archive, key, [cert])
+	sign_package_archive(package.product, archive, key, [cert])
 
 	with tarfile.open(archive, "r:") as tar:
 		members = tar.getmembers()
@@ -1247,12 +1254,12 @@ def test_sign_package_archive_resign_replaces_old_signature(tmp_path: Path) -> N
 	package = OpsiPackage(archive)
 
 	first_cert, first_key = _signer_cert_and_key()
-	package.sign_package_archive(archive, first_key, [first_cert])
+	sign_package_archive(package.product, archive, first_key, [first_cert])
 	with tarfile.open(archive, "r:") as tar:
 		first_member_count = len(tar.getmembers())
 
 	second_cert, second_key = _signer_cert_and_key()
-	package.sign_package_archive(archive, second_key, [second_cert])
+	sign_package_archive(package.product, archive, second_key, [second_cert])
 
 	with tarfile.open(archive, "r:") as tar:
 		members = tar.getmembers()
@@ -1275,4 +1282,123 @@ def test_sign_package_archive_rejects_non_ec_key(tmp_path: Path) -> None:
 	rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 	with pytest.raises(TypeError):
-		package.sign_package_archive(archive, rsa_key, [cert])  # ty: ignore[invalid-argument-type]
+		sign_package_archive(package.product, archive, rsa_key, [cert])  # ty: ignore[invalid-argument-type]
+
+
+def _signed_archive(tmp_path: Path, signing_pki: SigningPki) -> Path:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	cert, key = signing_pki.issue_signer()
+	sign_package_archive(OpsiPackage(archive).product, archive, key, [cert])
+	return archive
+
+
+def _rewrite_archive(archive: Path, replace: dict[str, bytes] | None = None, add: dict[str, bytes] | None = None) -> None:
+	"""Rewrite the outer tar with changed or additional members, keeping the signature file first."""
+	tmp_archive = archive.with_suffix(".tmp")
+	with tarfile.open(archive, "r:") as src, tarfile.open(tmp_archive, "w:") as dst:
+		for member in src.getmembers():
+			content = (replace or {}).get(member.name)
+			if content is None:
+				dst.addfile(member, src.extractfile(member))
+				continue
+			member.size = len(content)
+			dst.addfile(member, io.BytesIO(content))
+		for name, content in (add or {}).items():
+			info = tarfile.TarInfo(name=name)
+			info.size = len(content)
+			dst.addfile(info, io.BytesIO(content))
+	tmp_archive.replace(archive)
+
+
+@pytest.mark.linux
+def test_verify_package_archive_accepts_signed_package(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert result.valid
+	assert result.mode == "enforce"
+	assert result.signed_by == "CN=test signer"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_unsigned_package(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert "missing or not the first" in result.reason
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_modified_archive(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	with tarfile.open(archive, "r:") as tar:
+		name, size = next((m.name, m.size) for m in tar.getmembers() if m.isfile() and m.name != OPSI_SIGNATURE_FILENAME)
+	_rewrite_archive(archive, replace={name: b"x" * size})
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == f"Hash mismatch for '{name}'"
+	assert result.signers
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_unsigned_additional_archive(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	_rewrite_archive(archive, add={"BOOT.tar.zstd": b"data"})
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == "Unsigned top-level archive 'BOOT.tar.zstd'"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_untrusted_signer(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+
+	result = verify_package_archive(archive, TrustStore(mode="warn"))
+
+	assert not result.valid
+	assert result.mode == "warn"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_skips_verification_if_mode_is_off(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+
+	result = verify_package_archive(archive, TrustStore(mode="off"))
+
+	assert result.valid
+	assert result.mode == "off"
+
+
+@pytest.mark.linux
+def test_add_signature_to_package_adds_second_signer(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	cert, key = signing_pki.issue_signer("second signer")
+
+	add_signature_to_package(archive, key, [cert])
+
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert len(signature_doc["signatures"]) == 2
+	result = verify_package_archive(archive, signing_pki.trust_store)
+	assert result.valid
+	assert [signer.identity for signer in result.signers] == ["CN=test signer", "CN=second signer"]
+
+
+@pytest.mark.linux
+def test_add_signature_to_package_raises_if_package_is_not_signed(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	cert, key = signing_pki.issue_signer()
+
+	with pytest.raises(SigningError, match="not signed yet"):
+		add_signature_to_package(archive, key, [cert])

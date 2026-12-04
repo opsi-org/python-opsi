@@ -7,13 +7,19 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from functools import lru_cache
 from subprocess import check_output
 from typing import Any, cast
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey
 from packaging.version import Version
 
+from opsi.crypt.signing import EKU_OPSI_PACKAGE, generate_signing_keypair
+from opsi.crypt.signing._trust import TrustStore
+from opsi.crypt.ssl import create_ca
 from opsi.logging import logging_config
 from opsi.system.info import get_system
 
@@ -101,3 +107,35 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
 				print(thread.__dict__, file=sys.stderr)
 			raise RuntimeError(f"Left over threads after test: {left_over_threads}")
 		time.sleep(1)
+
+
+@dataclass
+class SigningPki:
+	"""A root CA with a trust store that trusts it."""
+
+	root_cert: x509.Certificate
+	root_key: EllipticCurvePrivateKey
+	trust_store: TrustStore
+
+	def issue_signer(
+		self, common_name: str = "test signer", eku: x509.ObjectIdentifier = EKU_OPSI_PACKAGE
+	) -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
+		"""Issue a signer certificate below the root CA that is valid for the purpose `eku`."""
+		key = generate_signing_keypair()
+		cert, _ = create_ca(
+			subject={"CN": common_name},
+			valid_days=1,
+			key=key,
+			ca_key=self.root_key,
+			ca_cert=self.root_cert,
+			path_length=0,
+			extended_key_usage=[eku],
+		)
+		return cert, key
+
+
+@pytest.fixture
+def signing_pki() -> SigningPki:
+	root_key = generate_signing_keypair()
+	root_cert, _ = create_ca(subject={"CN": "test root"}, valid_days=2, key=root_key, path_length=1)
+	return SigningPki(root_cert=root_cert, root_key=root_key, trust_store=TrustStore(mode="enforce", trusted_roots=[root_cert]))
