@@ -231,6 +231,37 @@ def decompress_command(archive: Path) -> str:
 	raise RuntimeError(f"Invalid compression of file '{archive}'")
 
 
+def extraction_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo:
+	"""
+	Filter for the members of a tar archive that is extracted to `dest_path`.
+
+	Rejects members that would be written outside of `dest_path`: absolute paths, paths with `..`
+	and paths that lead through an already extracted symbolic link to the outside. Hard links to
+	files outside of `dest_path` and device files and FIFOs are rejected, too.
+	Symbolic links themselves are allowed, also with an absolute target or a target outside of
+	`dest_path`, but nothing is ever written through them.
+	The special mode bits (setuid, setgid, sticky) and the write permission of group and others are
+	removed. The owner of the members is not set.
+
+	Raises
+	------
+	tarfile.FilterError
+		If a member is not allowed.
+	"""
+	member = tarfile.tar_filter(member, dest_path)
+	if member.isdev():
+		raise tarfile.SpecialFileError(member)
+	if member.islnk():
+		if os.path.isabs(member.linkname):
+			raise tarfile.AbsoluteLinkError(member)
+		dest_real_path = os.path.realpath(dest_path)
+		target_path = os.path.realpath(os.path.join(dest_real_path, member.linkname))
+		if os.path.commonpath([dest_real_path, target_path]) != dest_real_path:
+			raise tarfile.LinkOutsideDestinationError(member, target_path)
+	# The type stubs do not allow None, the runtime does (as tarfile.data_filter)
+	return cast(Any, member).replace(uid=None, gid=None, uname=None, gname=None, deep=False)
+
+
 def untar(tar: tarfile.TarFile, destination: Path, file_pattern: str | None = None) -> None:
 	extracted_members = 0
 	for member in tar:
@@ -238,7 +269,7 @@ def untar(tar: tarfile.TarFile, destination: Path, file_pattern: str | None = No
 			logger.debug("Member does not match file pattern %r: %r", file_pattern, member.name)
 			continue
 		logger.debug("Extracting member: %r", member.name)
-		tar.extract(member, path=destination, filter="fully_trusted")
+		tar.extract(member, path=destination, filter=extraction_filter)
 		extracted_members += 1
 
 	if file_pattern and not extracted_members:
@@ -307,19 +338,16 @@ def extract_archive_internal(
 def extract_archive(
 	archive: Path, destination: Path, *, file_pattern: str | None = None, progress_listener: ArchiveProgressListener | None = None
 ) -> None:
-	use_commands = False
+	"""
+	Extract the archive `archive` to `destination`.
+
+	Tar archives are extracted with `extraction_filter`, so nothing is written outside of `destination`.
+	Only cpio archives on Linux are extracted by the external command `cpio`.
+	"""
 	if is_linux():
 		file_type = get_file_type(archive)
-		if (
-			archive.suffixes
-			and ".cpio" in archive.suffixes[-2:]
-			or file_type == "cpio"
-			or (archive.suffixes and archive.suffixes[-1] in (".gz", ".gzip") or file_type == "gzip")
-			and use_pigz()
-		):
-			use_commands = True
-	if use_commands:
-		return extract_archive_external(archive, destination, file_pattern=file_pattern, progress_listener=progress_listener)
+		if archive.suffixes and ".cpio" in archive.suffixes[-2:] or file_type == "cpio":
+			return extract_archive_external(archive, destination, file_pattern=file_pattern, progress_listener=progress_listener)
 	return extract_archive_internal(archive, destination, file_pattern=file_pattern, progress_listener=progress_listener)
 
 
