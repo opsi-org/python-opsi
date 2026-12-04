@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 
 SigningVerifyMode = Literal["off", "warn", "enforce"]
 
+# The trust.toml that is delivered with updates and the one that is managed by the administrator
+SIGNING_TRUST_SHIPPED_FILE = Path("/usr/share/opsiconfd/signing-trust/trust.toml")
+SIGNING_TRUST_LOCAL_FILE = Path("/etc/opsi/signing-trust/trust.toml")
+
 
 class SigningError(Exception):
 	"""Raised if signing fails or the signing configuration is invalid."""
