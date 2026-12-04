@@ -621,6 +621,7 @@ def test_extract_archive_allows_symbolic_links_with_any_target(tmp_path: Path) -
 	assert os.readlink(destination / "outside_link") == "../outside"
 
 
+@pytest.mark.linux
 def test_extract_archive_removes_special_mode_bits_and_write_permission_of_group_and_others(tmp_path: Path) -> None:
 	destination = _extract_tar(tmp_path, [_tar_member("setuid", mode=0o4777), _tar_member("writable", mode=0o666)])
 
