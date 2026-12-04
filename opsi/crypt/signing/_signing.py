@@ -52,11 +52,10 @@ SIGNING_MAX_INTERMEDIATE_CERTS = 2
 # Hash algorithms accepted for the signatures of certificates
 SIGNING_CERT_HASH_ALGORITHMS = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
 
-# uib's OID arc for signing purposes is not assigned yet (open point of the package signing spec).
-# A placeholder private-enterprise-number-style arc is used so that it is never mistaken for an
-# officially registered value.
-_OID_ARC_PLACEHOLDER = "1.3.6.1.4.1.99999.1"  # TODO: replace with uib's real assigned OID arc
-EKU_OPSI_PACKAGE = x509.ObjectIdentifier(f"{_OID_ARC_PLACEHOLDER}.1")
+# The OIDs are below the private enterprise number of uib (IANA 23807). 1.3.6.1.4.1.23807.1 is the arc
+# of opsi and .1 below it holds the extended key usages for signing, see signing-trust.md of opsi-spec.
+_OID_ARC_OPSI = "1.3.6.1.4.1.23807.1"
+EKU_OPSI_PACKAGE = x509.ObjectIdentifier(f"{_OID_ARC_OPSI}.1.1")
 
 
 @dataclass(slots=True, kw_only=True)
