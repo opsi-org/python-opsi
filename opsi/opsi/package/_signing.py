@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tarfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from opsi.crypt.hash import FileHashAlgorithm, hash_fileobj
 from opsi.crypt.signing._signing import (
@@ -33,6 +34,7 @@ from opsi.crypt.signing._signing import (
 	SignerInfo,
 	add_signature_to_document,
 	create_signature_document,
+	parse_signature_document,
 	verify_signature_document,
 )
 from opsi.crypt.signing._trust import SigningError, SigningVerifyMode, TrustStore
@@ -56,6 +58,25 @@ PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME = "BLAKE3"
 OPSI_SIGNATURE_MAX_FILE_SIZE = 1024 * 1024  # 1 MiB
 OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES = 1000
 OPSI_ARCHIVE_PREFIX = "OPSI.tar."
+
+_IDENTIFIER = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_ARCHIVE_NAME_PATTERNS = (
+	re.compile(r"(?:OPSI|CLIENT_DATA|SERVER_DATA|BOOT)\.tar\.(?:zstd|gz)"),
+	re.compile(rf"(?:OPSI|CLIENT_DATA|ASSETS)\.(?P<id>{_IDENTIFIER})\.tar\.(?:zstd|gz)"),
+)
+_COMPRESSION_EXTENSION = re.compile(r"\.(?:zstd|gz)$")
+_DATA_FIELDS = ("schema_version", "type", "creation_date", "package", "archives")
+_PACKAGE_FIELDS = ("product_id", "product_version", "package_version")
+_ARCHIVE_FIELDS = ("name", "size", "hash", "hash_algorithm")
+_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_valid_archive_name(name: str) -> bool:
+	"""Return `True` if `name` is the name of an allowed top-level archive of a signed package."""
+	for pattern in _ARCHIVE_NAME_PATTERNS:
+		if match := pattern.fullmatch(name):
+			return ".." not in (match.groupdict().get("id") or "")
+	return False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -129,12 +150,19 @@ def build_package_signature_data(product: Product, package_archive: Path) -> Pac
 	------
 	RuntimeError
 		If the package has more than `OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES` top-level archives.
+	ValueError
+		If a top-level entry is not a regular file or has a name that is not allowed in a signed package.
 	"""
 	entries: list[PackageArchiveEntry] = []
 	with tarfile.open(package_archive, "r:") as tar:
 		# Re-signing an already-signed package must not hash the old signature file: it gets
 		# replaced and would never match again.
-		members = [m for m in tar.getmembers() if m.isfile() and m.name != OPSI_SIGNATURE_FILENAME]
+		members = [m for m in tar.getmembers() if m.name != OPSI_SIGNATURE_FILENAME]
+		for member in members:
+			if not member.isfile():
+				raise ValueError(f"Top-level entry '{member.name}' is not a regular file")
+			if not _is_valid_archive_name(member.name):
+				raise ValueError(f"Top-level entry '{member.name}' is not an allowed archive name of a signed package")
 		if len(members) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES:
 			raise RuntimeError(
 				f"Package has {len(members)} top-level archives, exceeding the limit of {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES}"
@@ -156,7 +184,7 @@ def build_package_signature_data(product: Product, package_archive: Path) -> Pac
 			)
 
 	return PackageSignatureData(
-		package={"id": product.id, "productVersion": product.productVersion, "packageVersion": product.packageVersion},
+		package={"product_id": product.id, "product_version": product.productVersion, "package_version": product.packageVersion},
 		archives=entries,
 	)
 
@@ -203,7 +231,14 @@ def add_signature_to_package(package_archive: Path, private_key: EllipticCurvePr
 
 
 def read_package_signature_file(package_archive: Path) -> dict | None:
-	"""Return the parsed OPSI_SIGNATURE.json of the package, or `None` if the package is not signed."""
+	"""
+	Return the parsed OPSI_SIGNATURE.json of the package, or `None` if the package is not signed.
+
+	Raises
+	------
+	ValueError
+		If the signature file is not valid JSON or has a duplicate key in an object.
+	"""
 	with tarfile.open(package_archive, "r:") as tar:
 		try:
 			member = tar.getmember(OPSI_SIGNATURE_FILENAME)
@@ -212,7 +247,7 @@ def read_package_signature_file(package_archive: Path) -> dict | None:
 		fileobj = tar.extractfile(member)
 		if fileobj is None:
 			return None
-		return json.loads(fileobj.read().decode("utf-8"))
+		return parse_signature_document(fileobj.read(OPSI_SIGNATURE_MAX_FILE_SIZE + 1))
 
 
 def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
@@ -236,6 +271,74 @@ def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
 	tmp_archive.replace(package_archive)
 
 
+def _check_fields(obj: Any, fields: tuple[str, ...], what: str) -> str:
+	if not isinstance(obj, dict):
+		return f"{what} is not an object"
+	for key in obj:
+		if key not in fields:
+			return f"Unknown field '{key}' in {what}"
+	for key in fields:
+		if key not in obj:
+			return f"Missing field '{key}' in {what}"
+	return ""
+
+
+def _check_package_data(data: dict[str, Any]) -> str:
+	"""Evaluate the signed `data` strictly. Return the reason why it is not valid, empty if it is valid."""
+	# Version and type come first: the fields of an unknown version are not known.
+	if data.get("schema_version") != SIGNING_SCHEMA_VERSION:
+		return f"Unknown schema_version {data.get('schema_version')!r}"
+	if data.get("type") != SIGNATURE_DATA_TYPE_OPSI_PACKAGE:
+		return f"Unknown data.type {data.get('type')!r}"
+	if reason := _check_fields(data, _DATA_FIELDS, "signature data"):
+		return reason
+	if not isinstance(data["creation_date"], str):
+		return "Invalid creation_date"
+	if reason := _check_fields(data["package"], _PACKAGE_FIELDS, "package identity"):
+		return reason
+	if not all(isinstance(value, str) and value for value in data["package"].values()):
+		return "Invalid package identity"
+	archives = data["archives"]
+	if not isinstance(archives, list):
+		return "Invalid archives"
+	if len(archives) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES:
+		return f"Signature lists more than {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES} archives"
+	seen: set[str] = set()
+	for entry in archives:
+		if reason := _check_fields(entry, _ARCHIVE_FIELDS, "archive entry"):
+			return reason
+		if entry["hash_algorithm"] != PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME:
+			return f"Unknown hash_algorithm {entry['hash_algorithm']!r}"
+		name = entry["name"]
+		if not isinstance(name, str) or not _is_valid_archive_name(name):
+			return f"Invalid archive name {name!r}"
+		if not isinstance(entry["size"], int) or isinstance(entry["size"], bool) or entry["size"] < 0:
+			return f"Invalid size of '{name}'"
+		if not isinstance(entry["hash"], str) or not _HASH.fullmatch(entry["hash"]):
+			return f"Invalid hash of '{name}'"
+		# Two archives that only differ in the compression are duplicates
+		key = _COMPRESSION_EXTENSION.sub("", name)
+		if key in seen:
+			return f"Duplicate archive '{name}'"
+		seen.add(key)
+	return ""
+
+
+def _check_package_identity(package_archive: Path, identity: dict[str, str]) -> str:
+	"""Compare the signed package identity with the metadata of the archive OPSI. Return the reason on a mismatch."""
+	# Imported here because _package imports this module
+	from opsi.opsi.package._package import OpsiPackage
+
+	try:
+		product = OpsiPackage(package_archive).product
+	except Exception as err:
+		return f"Could not read the metadata of the archive OPSI: {err}"
+	actual = {"product_id": product.id, "product_version": product.productVersion, "package_version": product.packageVersion}
+	if identity != actual:
+		return f"The package identity {identity} does not match the metadata of the archive OPSI {actual}"
+	return ""
+
+
 def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> PackageVerificationResult:
 	"""
 	Verify the signature of a package archive with the 8-step procedure of the signing spec.
@@ -245,8 +348,8 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 	caller (e.g. the import step of opsiconfd), not to this function. Only with mode "off" the
 	verification is skipped.
 
-	The check of the package identity against the control file of the OPSI archive is left to the
-	caller, this function only checks that the claimed identity is well-formed.
+	After the archives are verified, the signed package identity is compared with the metadata of
+	the archive OPSI.
 	"""
 	mode = trust_store.mode
 	if mode == "off":
@@ -281,7 +384,12 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 			raw = fileobj.read(OPSI_SIGNATURE_MAX_FILE_SIZE + 1)
 			if len(raw) > OPSI_SIGNATURE_MAX_FILE_SIZE:
 				return failed(f"{OPSI_SIGNATURE_FILENAME} exceeds the size limit")
-			signature_doc = json.loads(raw.decode("utf-8"))
+			signature_doc = parse_signature_document(raw)
+			data = signature_doc.get("data")
+			if not isinstance(data, dict):
+				return failed("Malformed signature document")
+			if reason := _check_package_data(data):
+				return failed(reason)
 
 			verification = verify_signature_document(
 				signature_doc, trust_store, data_type=SIGNATURE_DATA_TYPE_OPSI_PACKAGE, required_eku=EKU_OPSI_PACKAGE
@@ -291,13 +399,6 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 				return failed(verification.reason)
 
 			# From here on `data` is signed by a trusted signer.
-			data = signature_doc["data"]
-			if len(data.get("archives", [])) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES:
-				return failed(f"Signature lists more than {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES} archives")
-			for entry in data.get("archives", []):
-				if entry.get("hash_algorithm") != PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME:
-					return failed(f"Unknown hash_algorithm {entry.get('hash_algorithm')!r}")
-
 			# Reject any top-level member not listed in data.archives (and the dup-name case)
 			manifest_by_name = {entry["name"]: entry for entry in data.get("archives", [])}
 			seen_names: set[str] = set()
@@ -334,8 +435,9 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 				if actual_hash != entry["hash"]:
 					return failed(f"Hash mismatch for '{name}'")
 
-			if not isinstance(data.get("package"), dict) or "id" not in data["package"]:
-				return failed("Missing package identity in signature data")
+			# The archive OPSI is verified now, so its metadata can be trusted
+			if reason := _check_package_identity(package_archive, data["package"]):
+				return failed(reason)
 
 			return PackageVerificationResult(valid=True, mode=mode, signed_by=verification.signed_by, signers=signers)
 	except (tarfile.TarError, json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError) as err:

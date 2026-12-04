@@ -3,6 +3,7 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+import base64
 import io
 import json
 import tarfile
@@ -11,7 +12,7 @@ from contextlib import nullcontext
 from os import symlink
 from pathlib import Path
 from shutil import copy
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from cryptography import x509
@@ -24,6 +25,7 @@ from hypothesis.strategies import sampled_from
 from opsi.archive import ArchiveProgress, ArchiveProgressListener
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.crypt.signing import generate_signing_keypair
+from opsi.crypt.signing._signing import create_signature_document
 from opsi.crypt.signing._trust import SigningError, TrustStore
 from opsi.crypt.ssl import create_ca
 from opsi.logging import LOG_WARNING
@@ -1161,9 +1163,9 @@ def test_build_signature_data(tmp_path: Path) -> None:
 	assert signature_data.schema_version == 1
 	assert signature_data.type == "opsi-package"
 	assert signature_data.package == {
-		"id": "localboot_new",
-		"productVersion": "42.0",
-		"packageVersion": "1337",
+		"product_id": "localboot_new",
+		"product_version": "42.0",
+		"package_version": "1337",
 	}
 	# creation_date must be a parseable UTC timestamp in the documented wire format
 	time.strptime(signature_data.creation_date, "%Y-%m-%dT%H:%M:%SZ")
@@ -1233,9 +1235,9 @@ def test_sign_package_archive(tmp_path: Path) -> None:
 		assert remaining == members_before
 
 	assert signature_doc["data"]["package"] == {
-		"id": "localboot_new",
-		"productVersion": "42.0",
-		"packageVersion": "1337",
+		"product_id": "localboot_new",
+		"product_version": "42.0",
+		"package_version": "1337",
 	}
 	assert len(signature_doc["signatures"]) == 1
 	sig_entry = signature_doc["signatures"][0]
@@ -1244,7 +1246,7 @@ def test_sign_package_archive(tmp_path: Path) -> None:
 	# The signature must actually verify against the canonical form of the signed data,
 	# using the signer's own public key - not just "a signature is present".
 	canonical = json_encode(signature_doc["data"], canonical=True)
-	key.public_key().verify(bytes.fromhex(sig_entry["signature"]), canonical, ec.ECDSA(hashes.SHA256()))
+	key.public_key().verify(base64.b64decode(sig_entry["value"], validate=True), canonical, ec.ECDSA(hashes.SHA256()))
 
 
 @pytest.mark.linux
@@ -1460,3 +1462,148 @@ def test_verify_package_archive_rejects_too_many_top_level_entries(tmp_path: Pat
 
 	assert not result.valid
 	assert "more than 1000 top-level entries" in result.reason
+
+
+def _sign_data(archive: Path, signing_pki: SigningPki, data: dict[str, Any], raw: bytes | None = None) -> None:
+	"""Sign `data` as it is (also if it is invalid) and write the signature file as the first entry."""
+	cert, key = signing_pki.issue_signer()
+	signature_bytes = raw or json.dumps(create_signature_document(data, key, [cert])).encode()
+	info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
+	info.size = len(signature_bytes)
+	members = [member for member in _read_members(archive) if member[0].name != OPSI_SIGNATURE_FILENAME]
+	_write_members(archive, [(info, signature_bytes), *members])
+
+
+def _unsigned_archive(tmp_path: Path) -> Path:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+	return archive
+
+
+def _data_with(archive: Path, **changes: Any) -> dict[str, Any]:
+	data = build_package_signature_data(OpsiPackage(archive).product, archive).to_dict()
+	data.update(changes)
+	return data
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize(
+	("change", "reason"),
+	[
+		({"extra": 1}, "Unknown field 'extra' in signature data"),
+		({"creation_date": None}, "Invalid creation_date"),
+		({"schema_version": 2}, "Unknown schema_version 2"),
+		({"type": "other"}, "Unknown data.type 'other'"),
+		({"package": {"product_id": "x"}}, "Missing field 'product_version' in package identity"),
+		(
+			{"package": {"product_id": "x", "product_version": "1", "package_version": "1", "other": "y"}},
+			"Unknown field 'other' in package identity",
+		),
+		({"archives": "x"}, "Invalid archives"),
+	],
+)
+def test_verify_package_archive_rejects_invalid_signature_data(
+	tmp_path: Path, signing_pki: SigningPki, change: dict[str, Any], reason: str
+) -> None:
+	archive = _unsigned_archive(tmp_path)
+	_sign_data(archive, signing_pki, _data_with(archive, **change))
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == reason
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize(
+	("change", "reason"),
+	[
+		({"extra": 1}, "Unknown field 'extra' in archive entry"),
+		({"hash_algorithm": "MD5"}, "Unknown hash_algorithm 'MD5'"),
+		({"name": "OPSI.tar.bz2"}, "Invalid archive name 'OPSI.tar.bz2'"),
+		({"name": "../OPSI.tar.zstd"}, "Invalid archive name '../OPSI.tar.zstd'"),
+		({"name": "CLIENT_DATA..x.tar.zstd"}, "Invalid archive name 'CLIENT_DATA..x.tar.zstd'"),
+		({"name": "ASSETS.tar.zstd"}, "Invalid archive name 'ASSETS.tar.zstd'"),
+		({"name": f"CLIENT_DATA.{'a' * 129}.tar.zstd"}, f"Invalid archive name 'CLIENT_DATA.{'a' * 129}.tar.zstd'"),
+		({"size": -1}, "Invalid size of 'OPSI.tar.zstd'"),
+		({"size": True}, "Invalid size of 'OPSI.tar.zstd'"),
+		({"hash": "ABC"}, "Invalid hash of 'OPSI.tar.zstd'"),
+	],
+)
+def test_verify_package_archive_rejects_invalid_archive_entry(
+	tmp_path: Path, signing_pki: SigningPki, change: dict[str, Any], reason: str
+) -> None:
+	archive = _unsigned_archive(tmp_path)
+	data = _data_with(archive)
+	entry = next(entry for entry in data["archives"] if entry["name"] == "OPSI.tar.zstd")
+	entry.update(change)
+	_sign_data(archive, signing_pki, data)
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == reason
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("duplicate_name", ["OPSI.tar.zstd", "OPSI.tar.gz"])
+def test_verify_package_archive_rejects_duplicate_archive_entry(tmp_path: Path, signing_pki: SigningPki, duplicate_name: str) -> None:
+	archive = _unsigned_archive(tmp_path)
+	data = _data_with(archive)
+	data["archives"].append({**next(entry for entry in data["archives"] if entry["name"] == "OPSI.tar.zstd"), "name": duplicate_name})
+	_sign_data(archive, signing_pki, data)
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == f"Duplicate archive '{duplicate_name}'"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_duplicate_json_keys(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	cert, key = signing_pki.issue_signer()
+	document = json.dumps(create_signature_document(_data_with(archive), key, [cert]))
+	_sign_data(archive, signing_pki, {}, raw=document.replace('"type": "opsi-package"', '"type": "x", "type": "opsi-package"', 1).encode())
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == "Could not verify package: Duplicate key 'type' in JSON object"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_identity_that_does_not_match_the_archive_opsi(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	package = {"product_id": "other_product", "product_version": "42.0", "package_version": "1337"}
+	_sign_data(archive, signing_pki, _data_with(archive, package=package))
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason.startswith("The package identity {'product_id': 'other_product'")
+	assert "does not match the metadata of the archive OPSI" in result.reason
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("name", ["OPSI.tar.bz2", "other.tar.zstd"])
+def test_build_package_signature_data_rejects_archive_name_that_is_not_allowed(tmp_path: Path, name: str) -> None:
+	archive = _unsigned_archive(tmp_path)
+	product = OpsiPackage(archive).product
+	_write_members(archive, [*_read_members(archive), (tarfile.TarInfo(name=name), b"")])
+
+	with pytest.raises(ValueError, match="not an allowed archive name"):
+		build_package_signature_data(product, archive)
+
+
+@pytest.mark.linux
+def test_build_package_signature_data_rejects_non_regular_entry(tmp_path: Path) -> None:
+	archive = _unsigned_archive(tmp_path)
+	link = tarfile.TarInfo(name="CLIENT_DATA.link.tar.zstd")
+	link.type = tarfile.SYMTYPE
+	link.linkname = "x"
+	product = OpsiPackage(archive).product
+	_write_members(archive, [*_read_members(archive), (link, b"")])
+
+	with pytest.raises(ValueError, match="not a regular file"):
+		build_package_signature_data(product, archive)

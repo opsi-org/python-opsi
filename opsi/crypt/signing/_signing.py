@@ -6,7 +6,7 @@
 """
 Signing and verification of signature documents, independent of the signed object.
 
-A signature document is `{"data": {...}, "signatures": [{"signature": "<hex>", "certificates": ["<pem>", ...]}]}`.
+A signature document is `{"data": {...}, "signatures": [{"type": "x509", "signer": "...", "signature_algorithm": "ECDSA-SHA256", "certificates": ["<pem>", ...], "value": "<base64>"}]}`.
 `data` is canonicalized per RFC 8785 (JSON Canonicalization Scheme) before signing.
 It names its purpose in `data.type`, for example a package or repository metadata.
 The verifier requires the extended key usage that matches this purpose in the signer certificate.
@@ -18,12 +18,14 @@ Revocation is a fingerprint list only (no CRL/OCSP), there is no timestamping an
 
 from __future__ import annotations
 
+import base64
 import datetime
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeIs
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePrivateKey, EllipticCurvePublicKey
@@ -34,6 +36,8 @@ from opsi.logging import get_logger
 from opsi.serialization import json_encode
 
 if TYPE_CHECKING:
+	from collections.abc import Iterator
+
 	from cryptography.hazmat.primitives.asymmetric.types import PublicKeyTypes
 	from cryptography.x509 import Certificate
 
@@ -42,7 +46,11 @@ logger = get_logger("opsi.crypt.signing")
 SIGNING_CURVE = ec.SECP256R1
 SIGNING_HASH_ALGORITHM = hashes.SHA256
 SIGNING_SCHEMA_VERSION = 1
+SIGNING_SIGNATURE_TYPE = "x509"
+SIGNING_SIGNATURE_ALGORITHM = "ECDSA-SHA256"
 SIGNING_MAX_INTERMEDIATE_CERTS = 2
+# Hash algorithms accepted for the signatures of certificates
+SIGNING_CERT_HASH_ALGORITHMS = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
 
 # uib's OID arc for signing purposes is not assigned yet (open point of the package signing spec).
 # A placeholder private-enterprise-number-style arc is used so that it is never mistaken for an
@@ -86,6 +94,32 @@ class SignatureVerification:
 	signers: list[SignerInfo] = field(default_factory=list)
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+	result: dict[str, Any] = {}
+	for key, value in pairs:
+		if key in result:
+			raise ValueError(f"Duplicate key '{key}' in JSON object")
+		result[key] = value
+	return result
+
+
+def parse_signature_document(raw: bytes | str) -> dict[str, Any]:
+	"""
+	Parse a signature document strictly.
+
+	Raises
+	------
+	ValueError
+		If the document is not valid JSON or has a duplicate key in an object.
+	TypeError
+		If the document is not a JSON object.
+	"""
+	document = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+	if not isinstance(document, dict):
+		raise TypeError("Signature document is not a JSON object")
+	return document
+
+
 def generate_signing_keypair() -> EllipticCurvePrivateKey:
 	"""Generate a private key of the only accepted signing type (ECDSA, P-256)."""
 	return ec.generate_private_key(SIGNING_CURVE())
@@ -100,8 +134,11 @@ def _signature_entry(data: dict[str, Any], private_key: EllipticCurvePrivateKey,
 		raise TypeError("Only ECDSA with curve P-256 (secp256r1) is accepted for signing")
 	signature = private_key.sign(json_encode(data, canonical=True), ec.ECDSA(SIGNING_HASH_ALGORITHM()))
 	return {
-		"signature": signature.hex(),
+		"type": SIGNING_SIGNATURE_TYPE,
+		"signer": format_signer_subject(cert_chain[0]) if cert_chain else "",
+		"signature_algorithm": SIGNING_SIGNATURE_ALGORITHM,
 		"certificates": [cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in cert_chain],
+		"value": base64.b64encode(signature).decode("ascii"),
 	}
 
 
@@ -142,11 +179,95 @@ def add_signature_to_document(
 	signature_document["signatures"].append(_signature_entry(signature_document["data"], private_key, cert_chain))
 
 
+def _issued_by(cert: Certificate, issuer: Certificate) -> bool:
+	"""Return `True` if the name of the issuer matches and `issuer` created the signature of `cert`."""
+	try:
+		cert.verify_directly_issued_by(issuer)
+	except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm):
+		return False
+	return True
+
+
+def _find_paths(path: list[Certificate], intermediates: list[Certificate], anchors: list[Certificate]) -> Iterator[list[Certificate]]:
+	"""Yield all paths from the last certificate of `path` to a trust anchor."""
+	current = path[-1]
+	for anchor in anchors:
+		if _issued_by(current, anchor):
+			yield [*path, anchor]
+	for intermediate in intermediates:
+		if all(intermediate is not cert for cert in path) and _issued_by(current, intermediate):
+			yield from _find_paths([*path, intermediate], intermediates, anchors)
+
+
+def _get_extension(cert: Certificate, extension_class: type[x509.ExtensionType]) -> Any:
+	try:
+		return cert.extensions.get_extension_for_class(extension_class).value
+	except x509.ExtensionNotFound:
+		return None
+
+
+def _check_signer_certificate(cert: Certificate, required_eku: x509.ObjectIdentifier) -> str:
+	if not _has_signing_curve(cert.public_key()):
+		return "Signer certificate's key is not ECDSA P-256"
+	basic_constraints = _get_extension(cert, x509.BasicConstraints)
+	if basic_constraints is not None and basic_constraints.ca:
+		return "Signer certificate must not be a CA"
+	key_usage = _get_extension(cert, x509.KeyUsage)
+	if key_usage is None or not key_usage.digital_signature:
+		return "Signer certificate is not allowed to create digital signatures"
+	eku = _get_extension(cert, x509.ExtendedKeyUsage)
+	if eku is None:
+		return "Signer certificate has no Extended Key Usage extension"
+	if x509.OID_CODE_SIGNING not in eku or required_eku not in eku:
+		return "Signer certificate is not authorized for this type of signature"
+	return ""
+
+
+def _check_ca_certificate(cert: Certificate, cas_below: int, required_eku: x509.ObjectIdentifier) -> str:
+	basic_constraints = _get_extension(cert, x509.BasicConstraints)
+	if basic_constraints is None or not basic_constraints.ca:
+		return "is not a CA"
+	if basic_constraints.path_length is not None and basic_constraints.path_length < cas_below:
+		return "exceeds its path length"
+	key_usage = _get_extension(cert, x509.KeyUsage)
+	if key_usage is None or not key_usage.key_cert_sign:
+		return "is not allowed to sign certificates"
+	eku = _get_extension(cert, x509.ExtendedKeyUsage)
+	if eku is not None and required_eku not in eku:
+		return "is not authorized for this type of signature"
+	return ""
+
+
+def _check_certificate_path(path: list[Certificate], trust_store: TrustStore, required_eku: x509.ObjectIdentifier) -> str:
+	"""Check the validity, the revocation and the constraints of a path from the signer to a trust anchor."""
+	now = datetime.datetime.now(datetime.UTC)
+	for index, cert in enumerate(path):
+		name = f"Certificate '{cert.subject.rfc4514_string()}'"
+		if trust_store.is_revoked(cert):
+			return f"{name} is revoked"
+		if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
+			return f"{name} is not currently valid"
+		is_anchor = index == len(path) - 1
+		if not is_anchor:
+			issuer = path[index + 1]
+			if cert.not_valid_before_utc < issuer.not_valid_before_utc or cert.not_valid_after_utc > issuer.not_valid_after_utc:
+				return f"{name} is valid longer than its issuer"
+			if not isinstance(cert.signature_hash_algorithm, SIGNING_CERT_HASH_ALGORITHMS):
+				return f"{name} is signed with a weak hash algorithm"
+		if index > 0 and (reason := _check_ca_certificate(cert, index - 1, required_eku)):
+			return f"{name} {reason}"
+	return ""
+
+
 def _check_certificate_chain(cert_chain: list[Certificate], trust_store: TrustStore, required_eku: x509.ObjectIdentifier) -> str:
 	"""
-	Minimal chain validation: signer -> ... -> a certificate whose issuer matches one of the trusted roots.
+	Validate the certificate chain of a signature.
 
-	Expiry and revocation are checked along the way, and the signer certificate has to carry `required_eku`.
+	The first certificate is the signer. The others only help to build the path to a trust anchor of
+	the trust store and can be in any order. Self-issued certificates in the list (roots) are ignored.
+	Trust results only from a path to a trust anchor. Every certificate of the path is checked for
+	validity (also within the validity of its issuer), revocation and its constraints (CA, path
+	length, key usage, extended key usage).
 
 	Returns
 	-------
@@ -155,40 +276,20 @@ def _check_certificate_chain(cert_chain: list[Certificate], trust_store: TrustSt
 	if not cert_chain:
 		return "No certificate in signature"
 	if len(cert_chain) > SIGNING_MAX_INTERMEDIATE_CERTS + 1:
-		return f"Certificate chain too long (max {SIGNING_MAX_INTERMEDIATE_CERTS} intermediates)"
+		return f"Too many certificates in signature (max {SIGNING_MAX_INTERMEDIATE_CERTS + 1})"
 
-	signer_cert = cert_chain[0]
-	if not _has_signing_curve(signer_cert.public_key()):
-		return "Signer certificate's key is not ECDSA P-256"
-	try:
-		eku = signer_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-	except x509.ExtensionNotFound:
-		return "Signer certificate has no Extended Key Usage extension"
-	if required_eku not in eku:
-		return "Signer certificate is not authorized for this type of signature"
+	signer_cert, *others = cert_chain
+	if reason := _check_signer_certificate(signer_cert, required_eku):
+		return reason
+	intermediates = [cert for cert in others if cert.issuer != cert.subject]
 
-	now = datetime.datetime.now(datetime.UTC)
-	for cert in cert_chain:
-		if trust_store.is_revoked(cert):
-			return f"Certificate '{cert.subject.rfc4514_string()}' is revoked"
-		if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
-			return f"Certificate '{cert.subject.rfc4514_string()}' is not currently valid"
-
-	last = cert_chain[-1]
-	for root in trust_store.trusted_roots:
-		if last.issuer != root.subject:
-			continue
-		if trust_store.is_revoked(root):
-			return f"Certificate '{root.subject.rfc4514_string()}' is revoked"
-		root_public_key = root.public_key()
-		if not isinstance(root_public_key, EllipticCurvePublicKey):
-			continue
-		try:
-			root_public_key.verify(last.signature, last.tbs_certificate_bytes, ec.ECDSA(SIGNING_HASH_ALGORITHM()))
-		except InvalidSignature:
-			continue
-		return ""
-	return "Certificate chain does not lead to a trusted root"
+	reason = "Certificate chain does not lead to a trusted root"
+	for path in _find_paths([signer_cert], intermediates, trust_store.trusted_roots):
+		path_reason = _check_certificate_path(path, trust_store, required_eku)
+		if not path_reason:
+			return ""
+		reason = path_reason
+	return reason
 
 
 def verify_signature_document(
@@ -227,8 +328,15 @@ def verify_signature_document(
 	reason = "No valid signature found"
 	signers: list[SignerInfo] = []
 	for entry in signatures:
+		# Entries of an unknown type or algorithm are skipped, they do not count as valid signatures.
+		if not isinstance(entry, dict) or entry.get("type") != SIGNING_SIGNATURE_TYPE:
+			logger.warning("Skipping signature entry of unknown type: %r", entry.get("type") if isinstance(entry, dict) else entry)
+			continue
+		if entry.get("signature_algorithm") != SIGNING_SIGNATURE_ALGORITHM:
+			logger.warning("Skipping signature entry with unknown algorithm: %r", entry.get("signature_algorithm"))
+			continue
 		try:
-			sig_bytes = bytes.fromhex(entry["signature"])
+			sig_bytes = base64.b64decode(entry["value"], validate=True)
 			cert_chain = [x509.load_pem_x509_certificate(pem.encode("ascii")) for pem in entry["certificates"]]
 			signer_cert = cert_chain[0]
 		except Exception as err:

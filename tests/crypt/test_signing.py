@@ -7,6 +7,7 @@
 Tests for opsi.crypt.signing
 """
 
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	add_signature_to_document,
 	create_signature_document,
+	parse_signature_document,
 	verify_signature_document,
 )
 from opsi.crypt.signing._trust import SigningError, TrustStore
@@ -109,20 +111,11 @@ def test_verify_signature_document_rejects_revoked_signer(signing_pki: SigningPk
 
 
 def test_verify_signature_document_rejects_chain_signed_by_other_key(signing_pki: SigningPki) -> None:
-	other_root_key = generate_signing_keypair()
-	other_root_cert, _ = create_ca(subject={"CN": "test root"}, valid_days=2, key=other_root_key, path_length=1)
-	signer_key = generate_signing_keypair()
-	cert, _ = create_ca(
-		subject={"CN": "test signer"},
-		valid_days=1,
-		key=signer_key,
-		ca_key=other_root_key,
-		ca_cert=other_root_cert,
-		extended_key_usage=[EKU_OPSI_PACKAGE],
-	)
-	doc = create_signature_document(_data(), signer_key, [cert])
-
 	# Same subject as the trusted root, but a different key
+	other_pki = SigningPki.create("test root")
+	cert, key = other_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+
 	result = _verify(doc, signing_pki.trust_store)
 
 	assert not result.valid
@@ -130,16 +123,8 @@ def test_verify_signature_document_rejects_chain_signed_by_other_key(signing_pki
 
 
 def test_verify_signature_document_rejects_signer_key_on_other_curve(signing_pki: SigningPki) -> None:
-	key = ec.generate_private_key(ec.SECP384R1())
-	cert, _ = create_ca(
-		subject={"CN": "test signer"},
-		valid_days=1,
-		key=key,
-		ca_key=signing_pki.root_key,
-		ca_cert=signing_pki.root_cert,
-		extended_key_usage=[EKU_OPSI_PACKAGE],
-	)
-	doc = {"data": _data(), "signatures": [{"signature": "00", "certificates": [as_pem(cert)]}]}
+	cert, _ = signing_pki.issue_signer(key=ec.generate_private_key(ec.SECP384R1()))
+	doc = create_signature_document(_data(), generate_signing_keypair(), [cert])
 
 	result = _verify(doc, signing_pki.trust_store)
 
@@ -147,12 +132,192 @@ def test_verify_signature_document_rejects_signer_key_on_other_curve(signing_pki
 	assert result.signers[0].reason == "Signer certificate's key is not ECDSA P-256"
 
 
+def _verify_chain(pki: SigningPki, signer: tuple[x509.Certificate, Any], *chain: x509.Certificate) -> Any:
+	cert, key = signer
+	return _verify(create_signature_document(_data(), key, [cert, *chain]), pki.trust_store)
+
+
+def test_verify_signature_document_accepts_signer_below_intermediate(signing_pki: SigningPki) -> None:
+	intermediate = signing_pki.issue_ca()
+	signer = signing_pki.issue_signer(issuer=intermediate)
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert result.valid
+
+
+def test_verify_signature_document_accepts_two_intermediates(signing_pki: SigningPki) -> None:
+	pki = SigningPki.create(root_path_length=2)
+	first = pki.issue_ca("first", path_length=1)
+	second = pki.issue_ca("second", issuer=first, path_length=0, valid_days=4)
+	signer = pki.issue_signer(issuer=second)
+
+	result = _verify_chain(pki, signer, second[0], first[0])
+
+	assert result.valid
+
+
+def test_verify_signature_document_accepts_intermediates_in_any_order() -> None:
+	pki = SigningPki.create(root_path_length=2)
+	first = pki.issue_ca("first", path_length=1)
+	second = pki.issue_ca("second", issuer=first, path_length=0, valid_days=4)
+	signer = pki.issue_signer(issuer=second)
+
+	result = _verify_chain(pki, signer, first[0], second[0])
+
+	assert result.valid
+
+
+def test_verify_signature_document_ignores_root_in_certificates(signing_pki: SigningPki) -> None:
+	intermediate = signing_pki.issue_ca()
+	signer = signing_pki.issue_signer(issuer=intermediate)
+
+	result = _verify_chain(signing_pki, signer, signing_pki.root_cert, intermediate[0])
+
+	assert result.valid
+
+
+def test_verify_signature_document_rejects_signer_forged_below_real_intermediate(signing_pki: SigningPki) -> None:
+	# The intermediate is public. A signer that it did not issue must not be accepted.
+	intermediate = signing_pki.issue_ca()
+	forged_issuer = (intermediate[0], generate_signing_keypair())
+	signer = signing_pki.issue_signer(issuer=forged_issuer)
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate chain does not lead to a trusted root"
+
+
+def test_verify_signature_document_rejects_forged_intermediate(signing_pki: SigningPki) -> None:
+	forged_pki = SigningPki.create("test root")
+	intermediate = forged_pki.issue_ca()
+	signer = forged_pki.issue_signer(issuer=intermediate)
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate chain does not lead to a trusted root"
+
+
+def test_verify_signature_document_rejects_revoked_intermediate(signing_pki: SigningPki) -> None:
+	intermediate = signing_pki.issue_ca()
+	signer = signing_pki.issue_signer(issuer=intermediate)
+	signing_pki.trust_store.revoked_fingerprints.add(cert_fingerprint_sha256(intermediate[0]))
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=test intermediate' is revoked"
+
+
+def test_verify_signature_document_rejects_too_many_intermediates(signing_pki: SigningPki) -> None:
+	pki = SigningPki.create(root_path_length=3)
+	first = pki.issue_ca("first", path_length=2)
+	second = pki.issue_ca("second", issuer=first, path_length=1, valid_days=4)
+	third = pki.issue_ca("third", issuer=second, path_length=0, valid_days=3)
+	signer = pki.issue_signer(issuer=third)
+
+	result = _verify_chain(pki, signer, third[0], second[0], first[0])
+
+	assert not result.valid
+	assert result.reason == "Too many certificates in signature (max 3)"
+
+
+def test_verify_signature_document_rejects_intermediate_that_exceeds_path_length(signing_pki: SigningPki) -> None:
+	pki = SigningPki.create(root_path_length=2)
+	first = pki.issue_ca("first", path_length=0)
+	second = pki.issue_ca("second", issuer=first, path_length=0, valid_days=4)
+	signer = pki.issue_signer(issuer=second)
+
+	result = _verify_chain(pki, signer, second[0], first[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=first' exceeds its path length"
+
+
+def test_verify_signature_document_rejects_root_that_exceeds_path_length() -> None:
+	pki = SigningPki.create(root_path_length=0)
+	intermediate = pki.issue_ca()
+	signer = pki.issue_signer(issuer=intermediate)
+
+	result = _verify_chain(pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=test root' exceeds its path length"
+
+
+def test_verify_signature_document_rejects_intermediate_that_is_not_a_ca(signing_pki: SigningPki) -> None:
+	not_a_ca = signing_pki.issue_signer("not a ca")
+	signer = signing_pki.issue_signer(issuer=not_a_ca)
+
+	result = _verify_chain(signing_pki, signer, not_a_ca[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=not a ca' is not a CA"
+
+
+def test_verify_signature_document_rejects_intermediate_for_other_purpose(signing_pki: SigningPki) -> None:
+	intermediate = signing_pki.issue_ca(extended_key_usage=[x509.OID_CODE_SIGNING])
+	signer = signing_pki.issue_signer(issuer=intermediate)
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=test intermediate' is not authorized for this type of signature"
+
+
+def test_verify_signature_document_rejects_signer_that_is_valid_longer_than_its_issuer(signing_pki: SigningPki) -> None:
+	intermediate = signing_pki.issue_ca(valid_days=1)
+	signer = signing_pki.issue_signer(issuer=intermediate, valid_days=2)
+
+	result = _verify_chain(signing_pki, signer, intermediate[0])
+
+	assert not result.valid
+	assert result.reason == "Certificate 'CN=test signer' is valid longer than its issuer"
+
+
+def test_verify_signature_document_rejects_signer_that_is_a_ca(signing_pki: SigningPki) -> None:
+	signer = signing_pki.issue_ca("ca signer", extended_key_usage=[x509.OID_CODE_SIGNING, EKU_OPSI_PACKAGE])
+
+	result = _verify_chain(signing_pki, signer)
+
+	assert not result.valid
+	assert result.reason == "Signer certificate must not be a CA"
+
+
+def test_verify_signature_document_rejects_signer_without_digital_signature(signing_pki: SigningPki) -> None:
+	key_usage = x509.KeyUsage(
+		digital_signature=False,
+		content_commitment=False,
+		key_encipherment=True,
+		data_encipherment=False,
+		key_agreement=False,
+		key_cert_sign=False,
+		crl_sign=False,
+		encipher_only=False,
+		decipher_only=False,
+	)
+	signer = signing_pki.issue_signer(key_usage=key_usage)
+
+	result = _verify_chain(signing_pki, signer)
+
+	assert not result.valid
+	assert result.reason == "Signer certificate is not allowed to create digital signatures"
+
+
+def test_verify_signature_document_rejects_signer_without_code_signing(signing_pki: SigningPki) -> None:
+	signer = signing_pki.issue_signer(extended_key_usage=[EKU_OPSI_PACKAGE])
+
+	result = _verify_chain(signing_pki, signer)
+
+	assert not result.valid
+	assert result.reason == "Signer certificate is not authorized for this type of signature"
+
+
 def test_verify_signature_document_is_valid_if_one_of_several_signatures_verifies(signing_pki: SigningPki) -> None:
 	trusted_cert, trusted_key = signing_pki.issue_signer("trusted signer")
-	untrusted_key = generate_signing_keypair()
-	untrusted_cert, _ = create_ca(
-		subject={"CN": "untrusted signer"}, valid_days=1, key=untrusted_key, extended_key_usage=[EKU_OPSI_PACKAGE]
-	)
+	untrusted_cert, untrusted_key = SigningPki.create("other root").issue_signer("untrusted signer")
 	doc = create_signature_document(_data(), untrusted_key, [untrusted_cert])
 	add_signature_to_document(doc, trusted_key, [trusted_cert])
 
@@ -231,8 +396,7 @@ def test_load_trust_store_ignores_mode_and_uib_anchor_of_shipped_file(tmp_path: 
 
 def test_verify_signature_document_logs_ignored_invalid_signatures(signing_pki: SigningPki) -> None:
 	valid_cert, valid_key = signing_pki.issue_signer("valid signer")
-	invalid_key = generate_signing_keypair()
-	invalid_cert, _ = create_ca(subject={"CN": "invalid signer"}, valid_days=1, key=invalid_key, extended_key_usage=[EKU_OPSI_PACKAGE])
+	invalid_cert, invalid_key = SigningPki.create("other root").issue_signer("invalid signer")
 	doc = create_signature_document(_data(), invalid_key, [invalid_cert])
 	add_signature_to_document(doc, valid_key, [valid_cert])
 
@@ -241,3 +405,56 @@ def test_verify_signature_document_logs_ignored_invalid_signatures(signing_pki: 
 
 	assert result.valid
 	assert "Ignoring invalid signature of 'CN=invalid signer'" in stream.getvalue()
+
+
+def test_create_signature_document_writes_signature_entry_with_type_algorithm_signer_and_base64_value(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+
+	entry = create_signature_document(_data(), key, [cert])["signatures"][0]
+
+	assert entry["type"] == "x509"
+	assert entry["signature_algorithm"] == "ECDSA-SHA256"
+	assert entry["signer"] == "CN=test signer"
+	assert entry["certificates"] == [as_pem(cert)]
+	assert base64.b64decode(entry["value"], validate=True)
+
+
+@pytest.mark.parametrize(
+	("change", "message"),
+	[
+		({"type": "openpgp"}, "unknown type"),
+		({"signature_algorithm": "ECDSA-SHA512"}, "unknown algorithm"),
+	],
+)
+def test_verify_signature_document_skips_entries_of_unknown_type_or_algorithm(
+	signing_pki: SigningPki, change: dict[str, str], message: str
+) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+	add_signature_to_document(doc, key, [cert])
+	doc["signatures"][0].update(change)
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream:
+		result = _verify(doc, signing_pki.trust_store)
+
+	assert result.valid
+	assert len(result.signers) == 1
+	assert message in stream.getvalue()
+
+
+def test_verify_signature_document_is_invalid_if_all_entries_are_skipped(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+	doc["signatures"][0]["type"] = "openpgp"
+
+	result = _verify(doc, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == "No valid signature found"
+
+
+def test_parse_signature_document_rejects_duplicate_keys_and_non_objects() -> None:
+	with pytest.raises(ValueError, match="Duplicate key 'a'"):
+		parse_signature_document('{"data": {"a": 1, "a": 2}}')
+	with pytest.raises(TypeError):
+		parse_signature_document("[]")

@@ -3,6 +3,8 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 import os
 import sys
 import threading
@@ -19,7 +21,7 @@ from packaging.version import Version
 
 from opsi.crypt.signing import EKU_OPSI_PACKAGE, generate_signing_keypair
 from opsi.crypt.signing._trust import TrustStore
-from opsi.crypt.ssl import create_ca
+from opsi.crypt.ssl import create_ca, create_server_cert
 from opsi.logging import logging_config
 from opsi.system.info import get_system
 
@@ -111,31 +113,69 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
 
 @dataclass
 class SigningPki:
-	"""A root CA with a trust store that trusts it."""
+	"""A root CA with a trust store that trusts it, and helpers to issue certificates below it."""
 
 	root_cert: x509.Certificate
 	root_key: EllipticCurvePrivateKey
 	trust_store: TrustStore
 
-	def issue_signer(
-		self, common_name: str = "test signer", eku: x509.ObjectIdentifier = EKU_OPSI_PACKAGE
+	@classmethod
+	def create(cls, common_name: str = "test root", root_path_length: int = 1) -> SigningPki:
+		root_key = generate_signing_keypair()
+		root_cert, _ = create_ca(subject={"CN": common_name}, valid_days=10, key=root_key, path_length=root_path_length)
+		return cls(root_cert=root_cert, root_key=root_key, trust_store=TrustStore(mode="enforce", trusted_roots=[root_cert]))
+
+	def issue_ca(
+		self,
+		common_name: str = "test intermediate",
+		*,
+		issuer: tuple[x509.Certificate, EllipticCurvePrivateKey] | None = None,
+		path_length: int = 0,
+		valid_days: int = 5,
+		extended_key_usage: list[x509.ObjectIdentifier] | None = None,
 	) -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
-		"""Issue a signer certificate below the root CA that is valid for the purpose `eku`."""
+		"""Issue an intermediate CA certificate. The issuer defaults to the root CA."""
+		issuer_cert, issuer_key = issuer or (self.root_cert, self.root_key)
 		key = generate_signing_keypair()
 		cert, _ = create_ca(
 			subject={"CN": common_name},
-			valid_days=1,
+			valid_days=valid_days,
 			key=key,
-			ca_key=self.root_key,
-			ca_cert=self.root_cert,
-			path_length=0,
-			extended_key_usage=[eku],
+			ca_key=issuer_key,
+			ca_cert=issuer_cert,
+			path_length=path_length,
+			extended_key_usage=extended_key_usage or [x509.OID_CODE_SIGNING, EKU_OPSI_PACKAGE],
+		)
+		return cert, key
+
+	def issue_signer(
+		self,
+		common_name: str = "test signer",
+		eku: x509.ObjectIdentifier = EKU_OPSI_PACKAGE,
+		*,
+		issuer: tuple[x509.Certificate, EllipticCurvePrivateKey] | None = None,
+		valid_days: int = 1,
+		key: EllipticCurvePrivateKey | None = None,
+		key_usage: x509.KeyUsage | None = None,
+		extended_key_usage: list[x509.ObjectIdentifier] | None = None,
+	) -> tuple[x509.Certificate, EllipticCurvePrivateKey]:
+		"""Issue a signer certificate for the purpose `eku`. The issuer defaults to the root CA."""
+		issuer_cert, issuer_key = issuer or (self.root_cert, self.root_key)
+		key = key or generate_signing_keypair()
+		cert, _ = create_server_cert(
+			subject={"CN": common_name},
+			valid_days=valid_days,
+			ip_addresses=set(),
+			hostnames=set(),
+			ca_key=issuer_key,
+			ca_cert=issuer_cert,
+			public_key=key.public_key(),
+			key_usage=key_usage,
+			extended_key_usage=extended_key_usage or [x509.OID_CODE_SIGNING, eku],
 		)
 		return cert, key
 
 
 @pytest.fixture
 def signing_pki() -> SigningPki:
-	root_key = generate_signing_keypair()
-	root_cert, _ = create_ca(subject={"CN": "test root"}, valid_days=2, key=root_key, path_length=1)
-	return SigningPki(root_cert=root_cert, root_key=root_key, trust_store=TrustStore(mode="enforce", trusted_roots=[root_cert]))
+	return SigningPki.create()
