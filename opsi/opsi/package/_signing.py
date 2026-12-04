@@ -18,6 +18,7 @@ Product whose identity is signed, verification needs no OpsiPackage and extracts
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import re
@@ -33,6 +34,8 @@ from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	SignerInfo,
 	add_signature_to_document,
+	check_signature_entry,
+	check_signer_for_signing,
 	create_signature_document,
 	parse_signature_document,
 	verify_signature_document,
@@ -44,6 +47,7 @@ if TYPE_CHECKING:
 	from cryptography.x509 import Certificate
 
 	from opsi.crypt.signing._algorithm import SigningPrivateKey
+	from opsi.crypt.signing._signer import Signer
 	from opsi.opsi.service.model.object import Product
 
 logger = get_logger("opsi.opsi.package._signing")
@@ -189,7 +193,30 @@ def build_package_signature_data(product: Product, package_archive: Path) -> Pac
 	)
 
 
-def sign_package_archive(product: Product, package_archive: Path, private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
+@dataclass(slots=True, kw_only=True)
+class PackageSigningResult:
+	"""
+	Result of `sign_package_archive` and `add_signature_to_package`.
+
+	Attributes
+	----------
+	signer : str
+		Identity of the signer.
+	valid_until : datetime
+		The end of the validity of the signer certificate chain. The signature is usable until then,
+		because the validity is checked when a package is installed.
+	expires_soon : bool
+		`True` if the signer certificate chain expires within 30 days.
+	"""
+
+	signer: str
+	valid_until: datetime.datetime
+	expires_soon: bool
+
+
+def sign_package_archive(
+	product: Product, package_archive: Path, key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]
+) -> PackageSigningResult:
 	"""
 	Sign an already-built .opsi package in place.
 
@@ -198,34 +225,48 @@ def sign_package_archive(product: Product, package_archive: Path, private_key: S
 	matches the required order (signature file first, then OPSI.tar.*, then the rest in any
 	order; the order of the rest is preserved). An existing signature is replaced.
 
+	The signer certificate must be valid now and allowed to sign packages. The signature is verified
+	with the signer certificate before it is written, which shows that key and certificate belong together.
+
 	Raises
 	------
 	TypeError
-		If the key is not an ECDSA P-256 key.
+		If the key is not of an allowed method.
+	SigningError
+		If the signer certificate cannot be used, the signer fails or its signature does not verify.
 	"""
+	validity = check_signer_for_signing(cert_chain, EKU_OPSI_PACKAGE)
 	signature_data = build_package_signature_data(product, package_archive)
-	signature_doc = create_signature_document(signature_data.to_dict(), private_key, cert_chain)
+	signature_doc = create_signature_document(signature_data.to_dict(), key_or_signer, cert_chain)
+	check_signature_entry(signature_doc["signatures"][0], signature_doc["data"])
 	_replace_signature_file(package_archive, signature_doc)
 	logger.notice("Signed package '%s' (%d archives)", package_archive, len(signature_data.archives))
+	return PackageSigningResult(signer=validity.identity, valid_until=validity.valid_until, expires_soon=validity.expires_soon)
 
 
-def add_signature_to_package(package_archive: Path, private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
+def add_signature_to_package(
+	package_archive: Path, key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]
+) -> PackageSigningResult:
 	"""
 	Add a further signature to an already signed package without rebuilding the manifest.
 
 	This allows several signers, for example a new key next to an old one during key rotation.
-	The package is valid if at least one signature verifies.
+	The package is valid if at least one signature verifies. The checks are the same as in `sign_package_archive`.
 
 	Raises
 	------
 	SigningError
-		If the package is not signed yet.
+		If the package is not signed yet, the signer certificate cannot be used, the signer fails
+		or its signature does not verify.
 	"""
+	validity = check_signer_for_signing(cert_chain, EKU_OPSI_PACKAGE)
 	signature_doc = read_package_signature_file(package_archive)
 	if signature_doc is None:
 		raise SigningError("Package is not signed yet; use sign_package_archive() for the first signature")
-	add_signature_to_document(signature_doc, private_key, cert_chain)
+	add_signature_to_document(signature_doc, key_or_signer, cert_chain)
+	check_signature_entry(signature_doc["signatures"][-1], signature_doc["data"])
 	_replace_signature_file(package_archive, signature_doc)
+	return PackageSigningResult(signer=validity.identity, valid_until=validity.valid_until, expires_soon=validity.expires_soon)
 
 
 def read_package_signature_file(package_archive: Path) -> dict | None:

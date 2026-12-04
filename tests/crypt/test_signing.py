@@ -8,6 +8,7 @@ Tests for opsi.crypt.signing
 """
 
 import base64
+import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from opsi.crypt.signing import EKU_OPSI_PACKAGE, SigningAlgorithm, generate_sign
 from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	add_signature_to_document,
+	check_signature_entry,
+	check_signer_for_signing,
 	create_signature_document,
 	parse_signature_document,
 	verify_signature_document,
@@ -493,3 +496,107 @@ def test_parse_signature_document_rejects_duplicate_keys_and_non_objects() -> No
 		parse_signature_document('{"data": {"a": 1, "a": 2}}')
 	with pytest.raises(TypeError):
 		parse_signature_document("[]")
+
+
+def test_check_signer_for_signing_returns_validity_and_warns_if_the_chain_expires_soon(signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream:
+		validity = check_signer_for_signing([cert], EKU_OPSI_PACKAGE)
+
+	assert validity.identity == "CN=test signer"
+	assert validity.valid_until == cert.not_valid_after_utc
+	assert validity.expires_soon
+	assert "expires on" in stream.getvalue()
+
+
+def test_check_signer_for_signing_does_not_warn_if_the_chain_is_valid_long_enough() -> None:
+	pki = SigningPki.create(root_valid_days=100)
+	cert, _ = pki.issue_signer(valid_days=60)
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream:
+		validity = check_signer_for_signing([cert], EKU_OPSI_PACKAGE)
+
+	assert not validity.expires_soon
+	assert stream.getvalue() == ""
+
+
+def test_check_signer_for_signing_uses_the_end_of_the_first_certificate_that_expires() -> None:
+	pki = SigningPki.create(root_valid_days=100)
+	intermediate = pki.issue_ca(valid_days=40)
+	cert, _ = pki.issue_signer(issuer=intermediate, valid_days=39)
+
+	validity = check_signer_for_signing([cert, intermediate[0]], EKU_OPSI_PACKAGE)
+
+	assert validity.valid_until == cert.not_valid_after_utc
+
+
+@pytest.mark.parametrize(
+	("validity", "message"),
+	[
+		((datetime.timedelta(days=-2), datetime.timedelta(days=-1)), "is not currently valid"),
+		((datetime.timedelta(days=1), datetime.timedelta(days=2)), "is not currently valid"),
+	],
+	ids=["expired", "not-yet-valid"],
+)
+def test_check_signer_for_signing_rejects_certificate_that_is_not_valid_now(
+	signing_pki: SigningPki, validity: tuple[datetime.timedelta, datetime.timedelta], message: str
+) -> None:
+	now = datetime.datetime.now(datetime.UTC)
+	cert, _ = signing_pki.issue_signer(validity=(now + validity[0], now + validity[1]))
+
+	with pytest.raises(SigningError, match=message):
+		check_signer_for_signing([cert], EKU_OPSI_PACKAGE)
+
+
+@pytest.mark.parametrize("extended_key_usage", [[x509.OID_CODE_SIGNING], [EKU_OPSI_PACKAGE]], ids=["no-purpose", "no-code-signing"])
+def test_check_signer_for_signing_rejects_certificate_that_is_not_allowed_to_sign_packages(
+	signing_pki: SigningPki, extended_key_usage: list[x509.ObjectIdentifier]
+) -> None:
+	cert, _ = signing_pki.issue_signer(extended_key_usage=extended_key_usage)
+
+	with pytest.raises(SigningError, match="not authorized"):
+		check_signer_for_signing([cert], EKU_OPSI_PACKAGE)
+
+
+def test_check_signer_for_signing_rejects_empty_and_too_long_chains(signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+
+	with pytest.raises(SigningError, match="No signer certificate"):
+		check_signer_for_signing([], EKU_OPSI_PACKAGE)
+	with pytest.raises(SigningError, match="Too many certificates"):
+		check_signer_for_signing([cert, cert, cert, cert], EKU_OPSI_PACKAGE)
+
+
+def test_check_signature_entry_accepts_matching_signature(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+
+	check_signature_entry(doc["signatures"][0], doc["data"])
+
+
+def test_check_signature_entry_rejects_key_that_does_not_belong_to_the_certificate(signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), generate_signing_keypair(signing_pki.algorithm), [cert])
+
+	with pytest.raises(SigningError, match="does not match the signer certificate"):
+		check_signature_entry(doc["signatures"][0], doc["data"])
+
+
+def test_check_signature_entry_rejects_key_of_another_method_than_the_certificate(signing_pki: SigningPki) -> None:
+	other_algorithm = next(algorithm for algorithm in SigningAlgorithm if algorithm != signing_pki.algorithm)
+	cert, _ = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), generate_signing_keypair(other_algorithm), [cert])
+
+	with pytest.raises(SigningError, match="of another method"):
+		check_signature_entry(doc["signatures"][0], doc["data"])
+
+
+@pytest.mark.parametrize("change", [{"value": "not base64!"}, {"certificates": []}])
+def test_check_signature_entry_rejects_invalid_entry(signing_pki: SigningPki, change: dict[str, Any]) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+	doc["signatures"][0].update(change)
+
+	with pytest.raises(SigningError, match="not valid"):
+		check_signature_entry(doc["signatures"][0], doc["data"])

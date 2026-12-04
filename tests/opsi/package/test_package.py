@@ -4,6 +4,7 @@
 # License: AGPL-3.0-only
 
 import base64
+import datetime
 import io
 import json
 import tarfile
@@ -15,7 +16,6 @@ from shutil import copy
 from typing import Any, Literal
 
 import pytest
-from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from hypothesis import given, settings
@@ -24,10 +24,9 @@ from hypothesis.strategies import sampled_from
 from opsi.archive import ArchiveProgress, ArchiveProgressListener
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.crypt.signing import generate_signing_keypair
-from opsi.crypt.signing._algorithm import SigningPrivateKey, verify_data
+from opsi.crypt.signing._algorithm import verify_data
 from opsi.crypt.signing._signing import create_signature_document
 from opsi.crypt.signing._trust import SigningError, TrustStore
-from opsi.crypt.ssl import create_ca
 from opsi.logging import LOG_WARNING
 from opsi.opsi.package import (
 	OpsiPackage,
@@ -1146,12 +1145,6 @@ def test_package_data_from_archive() -> None:
 	assert result["packageVersion"] == "1337.1"
 
 
-def _signer_cert_and_key() -> tuple[x509.Certificate, SigningPrivateKey]:
-	key = generate_signing_keypair()
-	cert, _ = create_ca(subject={"CN": "test signer"}, valid_days=1, key=key)
-	return cert, key
-
-
 @pytest.mark.linux
 def test_build_signature_data(tmp_path: Path) -> None:
 	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
@@ -1212,11 +1205,11 @@ def test_build_signature_data_excludes_existing_signature_file(tmp_path: Path) -
 
 
 @pytest.mark.linux
-def test_sign_package_archive(tmp_path: Path) -> None:
+def test_sign_package_archive(tmp_path: Path, signing_pki: SigningPki) -> None:
 	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
 	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
 	package = OpsiPackage(archive)
-	cert, key = _signer_cert_and_key()
+	cert, key = signing_pki.issue_signer()
 
 	with tarfile.open(archive, "r:") as tar:
 		members_before = {m.name: m.size for m in tar.getmembers() if m.isfile()}
@@ -1250,17 +1243,17 @@ def test_sign_package_archive(tmp_path: Path) -> None:
 
 
 @pytest.mark.linux
-def test_sign_package_archive_resign_replaces_old_signature(tmp_path: Path) -> None:
+def test_sign_package_archive_resign_replaces_old_signature(tmp_path: Path, signing_pki: SigningPki) -> None:
 	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
 	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
 	package = OpsiPackage(archive)
 
-	first_cert, first_key = _signer_cert_and_key()
+	first_cert, first_key = signing_pki.issue_signer()
 	sign_package_archive(package.product, archive, first_key, [first_cert])
 	with tarfile.open(archive, "r:") as tar:
 		first_member_count = len(tar.getmembers())
 
-	second_cert, second_key = _signer_cert_and_key()
+	second_cert, second_key = signing_pki.issue_signer()
 	sign_package_archive(package.product, archive, second_key, [second_cert])
 
 	with tarfile.open(archive, "r:") as tar:
@@ -1276,11 +1269,11 @@ def test_sign_package_archive_resign_replaces_old_signature(tmp_path: Path) -> N
 
 
 @pytest.mark.linux
-def test_sign_package_archive_rejects_non_ec_key(tmp_path: Path) -> None:
+def test_sign_package_archive_rejects_key_of_a_method_that_is_not_allowed(tmp_path: Path, signing_pki: SigningPki) -> None:
 	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
 	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
 	package = OpsiPackage(archive)
-	cert, _ = _signer_cert_and_key()
+	cert, _ = signing_pki.issue_signer()
 	rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 	with pytest.raises(TypeError):
@@ -1607,3 +1600,53 @@ def test_build_package_signature_data_rejects_non_regular_entry(tmp_path: Path) 
 
 	with pytest.raises(ValueError, match="not a regular file"):
 		build_package_signature_data(product, archive)
+
+
+@pytest.mark.linux
+def test_sign_package_archive_returns_signer_and_end_of_validity(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	cert, key = signing_pki.issue_signer()
+
+	result = sign_package_archive(OpsiPackage(archive).product, archive, key, [cert])
+
+	assert result.signer == "CN=test signer"
+	assert result.valid_until == cert.not_valid_after_utc
+	assert result.expires_soon
+
+
+@pytest.mark.linux
+def test_sign_package_archive_rejects_key_that_does_not_belong_to_the_certificate(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	cert, _ = signing_pki.issue_signer()
+	product = OpsiPackage(archive).product
+
+	with pytest.raises(SigningError, match="does not match the signer certificate"):
+		sign_package_archive(product, archive, generate_signing_keypair(signing_pki.algorithm), [cert])
+
+	assert read_package_signature_file(archive) is None
+
+
+@pytest.mark.linux
+def test_sign_package_archive_rejects_expired_signer_certificate(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _unsigned_archive(tmp_path)
+	now = datetime.datetime.now(datetime.UTC)
+	cert, key = signing_pki.issue_signer(validity=(now - datetime.timedelta(days=2), now - datetime.timedelta(days=1)))
+	product = OpsiPackage(archive).product
+
+	with pytest.raises(SigningError, match="not currently valid"):
+		sign_package_archive(product, archive, key, [cert])
+
+	assert read_package_signature_file(archive) is None
+
+
+@pytest.mark.linux
+def test_add_signature_to_package_rejects_key_that_does_not_belong_to_the_certificate(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	cert, _ = signing_pki.issue_signer("second signer")
+
+	with pytest.raises(SigningError, match="does not match the signer certificate"):
+		add_signature_to_package(archive, generate_signing_keypair(signing_pki.algorithm), [cert])
+
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert len(signature_doc["signatures"]) == 1

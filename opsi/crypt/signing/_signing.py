@@ -34,10 +34,10 @@ from opsi.crypt.signing._algorithm import (
 	get_key_algorithm,
 	is_allowed_certificate_signature,
 	is_issued_by,
-	sign_data,
 	verify_data,
 )
-from opsi.crypt.signing._trust import TrustStore
+from opsi.crypt.signing._signer import Signer, as_signer
+from opsi.crypt.signing._trust import SigningError, TrustStore
 from opsi.crypt.ssl import format_signer_subject
 from opsi.logging import get_logger
 from opsi.serialization import json_encode
@@ -52,6 +52,7 @@ logger = get_logger("opsi.crypt.signing")
 SIGNING_SCHEMA_VERSION = 1
 SIGNING_SIGNATURE_TYPE = "x509"
 SIGNING_MAX_INTERMEDIATE_CERTS = 2
+SIGNING_EXPIRY_WARNING_DAYS = 30
 
 # The OIDs are below the private enterprise number of uib (IANA 23807). 1.3.6.1.4.1.23807.1 is the arc
 # of opsi and .1 below it holds the extended key usages for signing, see signing-trust.md of opsi-spec.
@@ -120,30 +121,32 @@ def parse_signature_document(raw: bytes | str) -> dict[str, Any]:
 	return document
 
 
-def _signature_entry(data: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
-	algorithm = get_key_algorithm(private_key)
-	if algorithm is None:
-		raise TypeError(f"Only the methods {', '.join(SigningAlgorithm)} are allowed for signing, got {type(private_key).__name__}")
-	signature = sign_data(private_key, json_encode(data, canonical=True))
+def _signature_entry(data: dict[str, Any], key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]) -> dict[str, Any]:
+	signer = as_signer(key_or_signer)
+	signature = signer.sign(json_encode(data, canonical=True))
 	return {
 		"type": SIGNING_SIGNATURE_TYPE,
 		"signer": format_signer_subject(cert_chain[0]) if cert_chain else "",
-		"signature_algorithm": algorithm.value,
+		"signature_algorithm": signer.algorithm.value,
 		"certificates": [cert.public_bytes(serialization.Encoding.PEM).decode("ascii") for cert in cert_chain],
 		"value": base64.b64encode(signature).decode("ascii"),
 	}
 
 
-def create_signature_document(data: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> dict[str, Any]:
+def create_signature_document(
+	data: dict[str, Any], key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]
+) -> dict[str, Any]:
 	"""
 	Sign `data` and return the signature document.
+
+	The certificate chain is not checked, see `check_signer_for_signing` and `check_signature_entry`.
 
 	Parameters
 	----------
 	data : dict
 		The data to sign. It is canonicalized before signing.
-	private_key : SigningPrivateKey
-		Signing key. Only `ML-DSA-87` and ECDSA with the curve P-384 are accepted.
+	key_or_signer : SigningPrivateKey | Signer
+		Signing key or signer. Only `ML-DSA-87` and ECDSA with the curve P-384 are accepted.
 	cert_chain : list[Certificate]
 		Certificate chain of the signer, signer certificate first.
 
@@ -151,11 +154,15 @@ def create_signature_document(data: dict[str, Any], private_key: SigningPrivateK
 	------
 	TypeError
 		If the key is not of an allowed method.
+	SigningError
+		If the signer fails.
 	"""
-	return {"data": data, "signatures": [_signature_entry(data, private_key, cert_chain)]}
+	return {"data": data, "signatures": [_signature_entry(data, key_or_signer, cert_chain)]}
 
 
-def add_signature_to_document(signature_document: dict[str, Any], private_key: SigningPrivateKey, cert_chain: list[Certificate]) -> None:
+def add_signature_to_document(
+	signature_document: dict[str, Any], key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]
+) -> None:
 	"""
 	Add a signature of the existing `data` to `signature_document` in place.
 
@@ -165,8 +172,97 @@ def add_signature_to_document(signature_document: dict[str, Any], private_key: S
 	------
 	TypeError
 		If the key is not of an allowed method.
+	SigningError
+		If the signer fails.
 	"""
-	signature_document["signatures"].append(_signature_entry(signature_document["data"], private_key, cert_chain))
+	signature_document["signatures"].append(_signature_entry(signature_document["data"], key_or_signer, cert_chain))
+
+
+@dataclass(slots=True, kw_only=True)
+class SignerValidity:
+	"""
+	Until when a signer certificate chain can be used for signatures.
+
+	Attributes
+	----------
+	identity : str
+		Identity of the signer.
+	valid_until : datetime
+		The end of the validity of the first certificate of the chain that expires.
+	expires_soon : bool
+		`True` if `valid_until` is less than `SIGNING_EXPIRY_WARNING_DAYS` days away.
+	"""
+
+	identity: str
+	valid_until: datetime.datetime
+	expires_soon: bool
+
+
+def check_signer_for_signing(cert_chain: list[Certificate], required_eku: x509.ObjectIdentifier) -> SignerValidity:
+	"""
+	Check that the signer certificate can be used for a signature now.
+
+	The signer certificate has to be an end entity certificate that is allowed to sign and carries
+	`codeSigning` and `required_eku`, and every certificate of the chain has to be valid now. A warning
+	is logged if the chain expires within `SIGNING_EXPIRY_WARNING_DAYS` days.
+
+	Raises
+	------
+	SigningError
+		If the signer certificate cannot be used for a signature.
+	"""
+	if not cert_chain:
+		raise SigningError("No signer certificate")
+	if len(cert_chain) > SIGNING_MAX_INTERMEDIATE_CERTS + 1:
+		raise SigningError(f"Too many certificates (max {SIGNING_MAX_INTERMEDIATE_CERTS + 1})")
+	if reason := _check_signer_certificate(cert_chain[0], required_eku):
+		raise SigningError(reason)
+	now = datetime.datetime.now(datetime.UTC)
+	for cert in cert_chain:
+		if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
+			raise SigningError(
+				f"Certificate '{cert.subject.rfc4514_string()}' is not currently valid "
+				f"(from {cert.not_valid_before_utc.isoformat()} to {cert.not_valid_after_utc.isoformat()})"
+			)
+	valid_until = min(cert.not_valid_after_utc for cert in cert_chain)
+	identity = format_signer_subject(cert_chain[0])
+	expires_soon = valid_until - now < datetime.timedelta(days=SIGNING_EXPIRY_WARNING_DAYS)
+	if expires_soon:
+		logger.warning(
+			"The signer certificate chain of '%s' expires on %s, new signatures are usable only until then",
+			identity,
+			valid_until.isoformat(),
+		)
+	return SignerValidity(identity=identity, valid_until=valid_until, expires_soon=expires_soon)
+
+
+def check_signature_entry(entry: dict[str, Any], data: dict[str, Any]) -> None:
+	"""
+	Check that the signature of a new entry verifies with the signer certificate of the entry.
+
+	It shows that the key belongs to the certificate and that the key source returned a valid signature.
+
+	Raises
+	------
+	SigningError
+		If the signature does not verify.
+	"""
+	try:
+		signature = base64.b64decode(entry["value"], validate=True)
+		signer_public_key = x509.load_pem_x509_certificate(entry["certificates"][0].encode("ascii")).public_key()
+		algorithm = entry["signature_algorithm"]
+	except Exception as err:
+		raise SigningError(f"The signature entry is not valid: {err}") from err
+	key_algorithm = get_key_algorithm(signer_public_key)
+	if key_algorithm != algorithm:
+		raise SigningError(f"The key of the signer certificate ({key_algorithm}) is of another method than the signer ({algorithm})")
+	try:
+		verify_data(signer_public_key, signature, json_encode(data, canonical=True))
+	except InvalidSignature as err:
+		raise SigningError(
+			"The signature does not match the signer certificate: the private key does not belong to the certificate "
+			"or the key source returned an invalid signature"
+		) from err
 
 
 def _find_paths(path: list[Certificate], intermediates: list[Certificate], anchors: list[Certificate]) -> Iterator[list[Certificate]]:
