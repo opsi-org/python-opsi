@@ -23,6 +23,8 @@ from opsi.crypt.signing._signing import (
 )
 from opsi.crypt.signing._trust import SigningError, TrustStore
 from opsi.crypt.ssl import as_pem, cert_fingerprint_sha256, create_ca, write_certs_to_file
+from opsi.logging import LOG_WARNING
+from opsi.testing.helper import log_stream
 from tests.conftest import SigningPki
 
 DATA_TYPE = "test-type"
@@ -214,4 +216,28 @@ def test_load_trust_store_raises_on_invalid_mode(tmp_path: Path) -> None:
 	toml_path.write_text('mode = "sometimes"\n')
 
 	with pytest.raises(SigningError, match="Invalid mode"):
-		load_trust_store(toml_path)
+		load_trust_store(None, toml_path)
+
+
+def test_load_trust_store_ignores_mode_and_uib_anchor_of_shipped_file(tmp_path: Path, signing_pki: SigningPki) -> None:
+	write_certs_to_file([signing_pki.root_cert], tmp_path / "uib.pem")
+	(tmp_path / "trust.toml").write_text('mode = "enforce"\nuib_anchor = false\n[[anchor]]\nname = "uib"\nfile = "uib.pem"\n')
+
+	store = load_trust_store(tmp_path / "trust.toml", tmp_path / "missing.toml")
+
+	assert store.mode == "warn"
+	assert [cert.subject for cert in store.trusted_roots] == [signing_pki.root_cert.subject]
+
+
+def test_verify_signature_document_logs_ignored_invalid_signatures(signing_pki: SigningPki) -> None:
+	valid_cert, valid_key = signing_pki.issue_signer("valid signer")
+	invalid_key = generate_signing_keypair()
+	invalid_cert, _ = create_ca(subject={"CN": "invalid signer"}, valid_days=1, key=invalid_key, extended_key_usage=[EKU_OPSI_PACKAGE])
+	doc = create_signature_document(_data(), invalid_key, [invalid_cert])
+	add_signature_to_document(doc, valid_key, [valid_cert])
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream:
+		result = _verify(doc, signing_pki.trust_store)
+
+	assert result.valid
+	assert "Ignoring invalid signature of 'CN=invalid signer'" in stream.getvalue()

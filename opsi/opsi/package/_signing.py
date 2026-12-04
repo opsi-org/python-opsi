@@ -55,6 +55,7 @@ PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME = "BLAKE3"
 # Anti-DoS limits for reading the signature file and the outer archive.
 OPSI_SIGNATURE_MAX_FILE_SIZE = 1024 * 1024  # 1 MiB
 OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES = 1000
+OPSI_ARCHIVE_PREFIX = "OPSI.tar."
 
 
 @dataclass(slots=True, kw_only=True)
@@ -226,9 +227,10 @@ def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
 		sig_info.size = len(signature_bytes)
 		sig_info.mtime = int(time.time())
 		dst.addfile(sig_info, fileobj=io.BytesIO(signature_bytes))
-		for member in src.getmembers():
-			if member.name == OPSI_SIGNATURE_FILENAME:
-				continue
+		# Required order: signature file, OPSI archive, then the rest in its original order.
+		members = [member for member in src.getmembers() if member.name != OPSI_SIGNATURE_FILENAME]
+		members.sort(key=lambda member: not member.name.startswith(OPSI_ARCHIVE_PREFIX))
+		for member in members:
 			fileobj = src.extractfile(member) if member.isfile() else None
 			dst.addfile(member, fileobj=fileobj)
 	tmp_archive.replace(package_archive)
@@ -257,10 +259,20 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 
 	try:
 		with tarfile.open(package_archive, "r:") as tar:
-			members = tar.getmembers()
-			if not members or members[0].name != OPSI_SIGNATURE_FILENAME:
-				return failed(f"{OPSI_SIGNATURE_FILENAME} is missing or not the first archive member")
-			sig_member = members[0]
+			# Read the headers one by one to stop early at a manipulated package with too many entries.
+			members = []
+			for member in iter(tar.next, None):
+				members.append(member)
+				if len(members) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES + 1:
+					return failed(f"Package has more than {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES} top-level entries")
+			signature_members = [member for member in members if member.name == OPSI_SIGNATURE_FILENAME]
+			if not signature_members:
+				return failed(f"{OPSI_SIGNATURE_FILENAME} is missing")
+			if len(signature_members) > 1:
+				return failed(f"Duplicate {OPSI_SIGNATURE_FILENAME}")
+			sig_member = signature_members[0]
+			if not sig_member.isfile():
+				return failed(f"{OPSI_SIGNATURE_FILENAME} is not a regular file")
 			if sig_member.size > OPSI_SIGNATURE_MAX_FILE_SIZE:
 				return failed(f"{OPSI_SIGNATURE_FILENAME} exceeds the size limit")
 			fileobj = tar.extractfile(sig_member)
@@ -280,6 +292,8 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 
 			# From here on `data` is signed by a trusted signer.
 			data = signature_doc["data"]
+			if len(data.get("archives", [])) > OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES:
+				return failed(f"Signature lists more than {OPSI_SIGNATURE_MAX_ARCHIVE_ENTRIES} archives")
 			for entry in data.get("archives", []):
 				if entry.get("hash_algorithm") != PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME:
 					return failed(f"Unknown hash_algorithm {entry.get('hash_algorithm')!r}")
@@ -287,9 +301,11 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 			# Reject any top-level member not listed in data.archives (and the dup-name case)
 			manifest_by_name = {entry["name"]: entry for entry in data.get("archives", [])}
 			seen_names: set[str] = set()
-			for member in members[1:]:
-				if not member.isfile():
+			for member in members:
+				if member is sig_member:
 					continue
+				if not member.isfile():
+					return failed(f"Top-level entry '{member.name}' is not a regular file")
 				if member.name in seen_names:
 					return failed(f"Duplicate top-level archive '{member.name}'")
 				seen_names.add(member.name)
@@ -303,7 +319,7 @@ def verify_package_archive(package_archive: Path, trust_store: TrustStore) -> Pa
 				return failed("Signed archive missing from package")
 
 			# OPSI.tar.* is checked first, per the spec; everything else follows in any order
-			ordered_names = sorted(seen_names, key=lambda n: (not n.startswith("OPSI.tar"), n))
+			ordered_names = sorted(seen_names, key=lambda n: (not n.startswith(OPSI_ARCHIVE_PREFIX), n))
 			for name in ordered_names:
 				member = tar.getmember(name)
 				entry = manifest_by_name[name]

@@ -1330,7 +1330,7 @@ def test_verify_package_archive_rejects_unsigned_package(tmp_path: Path, signing
 	result = verify_package_archive(archive, signing_pki.trust_store)
 
 	assert not result.valid
-	assert "missing or not the first" in result.reason
+	assert result.reason == f"{OPSI_SIGNATURE_FILENAME} is missing"
 
 
 @pytest.mark.linux
@@ -1402,3 +1402,61 @@ def test_add_signature_to_package_raises_if_package_is_not_signed(tmp_path: Path
 
 	with pytest.raises(SigningError, match="not signed yet"):
 		add_signature_to_package(archive, key, [cert])
+
+
+def _read_members(archive: Path) -> list[tuple[tarfile.TarInfo, bytes]]:
+	with tarfile.open(archive, "r:") as tar:
+		return [(member, fileobj.read() if (fileobj := tar.extractfile(member)) else b"") for member in tar.getmembers()]
+
+
+def _write_members(archive: Path, members: list[tuple[tarfile.TarInfo, bytes]]) -> None:
+	with tarfile.open(archive, "w:") as tar:
+		for member, content in members:
+			tar.addfile(member, io.BytesIO(content) if member.isfile() else None)
+
+
+@pytest.mark.linux
+def test_sign_package_archive_writes_signature_then_opsi_archive_then_rest(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+
+	names = [member.name for member, _ in _read_members(archive)]
+
+	assert names[0] == OPSI_SIGNATURE_FILENAME
+	assert names[1].startswith("OPSI.tar.")
+	assert sorted(names[2:]) == ["CLIENT_DATA.tar.zstd", "SERVER_DATA.tar.zstd"]
+
+
+@pytest.mark.linux
+def test_verify_package_archive_accepts_any_member_order(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	_write_members(archive, list(reversed(_read_members(archive))))
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert result.valid
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_non_regular_top_level_entry(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	link = tarfile.TarInfo(name="link")
+	link.type = tarfile.SYMTYPE
+	link.linkname = "/etc/passwd"
+	_write_members(archive, [*_read_members(archive), (link, b"")])
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert result.reason == "Top-level entry 'link' is not a regular file"
+
+
+@pytest.mark.linux
+def test_verify_package_archive_rejects_too_many_top_level_entries(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	extra = [(tarfile.TarInfo(name=f"extra{i}"), b"") for i in range(1001)]
+	_write_members(archive, [*_read_members(archive), *extra])
+
+	result = verify_package_archive(archive, signing_pki.trust_store)
+
+	assert not result.valid
+	assert "more than 1000 top-level entries" in result.reason

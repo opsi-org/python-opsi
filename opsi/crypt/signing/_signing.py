@@ -264,4 +264,7 @@ def verify_signature_document(
 
 	if signed_by is None:
 		return SignatureVerification(valid=False, reason=reason, signers=signers)
+	for info in signers:
+		if not info.valid:
+			logger.warning("Ignoring invalid signature of '%s': %s", info.identity, info.reason)
 	return SignatureVerification(valid=True, signed_by=signed_by, signers=signers)

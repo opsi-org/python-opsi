@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import tomlkit
 from cryptography import x509
@@ -54,15 +54,21 @@ class TrustStore:
 		return cert_fingerprint_sha256(cert) in self.revoked_fingerprints
 
 
-def load_trust_store(*toml_paths: Path) -> TrustStore:
-	"""
-	Load and merge one or more trust.toml files.
+def _load_trust_file(toml_path: Path) -> dict[str, Any]:
+	return tomlkit.loads(toml_path.read_text(encoding="utf-8")).unwrap()
 
-	Pass the uib-shipped path first, then the admin-managed local path. `mode` and `uib_anchor`
-	only take effect from the LAST file that sets them (these settings apply only from the
-	administrator's file). `uib_anchor = false` disables anchors from the FIRST (shipped) path
-	specifically. Anchors and revoked fingerprints from every file are merged regardless of order.
-	Missing files are ignored.
+
+def _load_anchors(toml_path: Path, doc: dict[str, Any]) -> list[Certificate]:
+	return [x509.load_pem_x509_certificate((toml_path.parent / anchor["file"]).read_bytes()) for anchor in doc.get("anchor", [])]
+
+
+def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> TrustStore:
+	"""
+	Load and merge the trust.toml of the shipped trust store and of the administrator.
+
+	Anchors and revoked fingerprints of both files are merged. `mode` and `uib_anchor` only take
+	effect from the file of the administrator (`local`), so that an update cannot change them.
+	`uib_anchor = false` drops the anchors of the shipped file. Missing files are ignored.
 
 	Expected shape per file::
 
@@ -74,34 +80,37 @@ def load_trust_store(*toml_paths: Path) -> TrustStore:
 		[revoked]
 		fingerprints = ["<sha256 hex>", ...]
 
+	Parameters
+	----------
+	shipped : Path, optional
+		The trust.toml that is delivered with updates.
+	local : Path, optional
+		The trust.toml that is managed by the administrator.
+
 	Raises
 	------
 	SigningError
-		If a file contains an invalid `mode`.
+		If the file of the administrator contains an invalid `mode`.
 	"""
 	store = TrustStore()
+	shipped_anchors: list[Certificate] = []
+	local_anchors: list[Certificate] = []
 	uib_anchor_enabled = True
-	anchor_batches: list[list[Certificate]] = []
-	for toml_path in toml_paths:
-		if not toml_path.exists():
-			anchor_batches.append([])
+	for toml_path, is_local in ((shipped, False), (local, True)):
+		if toml_path is None or not toml_path.exists():
 			continue
-		doc = tomlkit.loads(toml_path.read_text(encoding="utf-8")).unwrap()
-		if "mode" in doc:
-			if doc["mode"] not in get_args(SigningVerifyMode):
-				raise SigningError(f"Invalid mode '{doc['mode']}' in {toml_path}")
-			store.mode = doc["mode"]
-		if "uib_anchor" in doc:
-			uib_anchor_enabled = bool(doc["uib_anchor"])
-		batch = []
-		for anchor in doc.get("anchor", []):
-			anchor_file = toml_path.parent / anchor["file"]
-			batch.append(x509.load_pem_x509_certificate(anchor_file.read_bytes()))
-		anchor_batches.append(batch)
-		for fingerprint in doc.get("revoked", {}).get("fingerprints", []):
-			store.revoked_fingerprints.add(fingerprint.lower())
-	if anchor_batches and not uib_anchor_enabled:
-		anchor_batches[0] = []
-	for batch in anchor_batches:
-		store.trusted_roots.extend(batch)
+		doc = _load_trust_file(toml_path)
+		if is_local:
+			if "mode" in doc:
+				if doc["mode"] not in get_args(SigningVerifyMode):
+					raise SigningError(f"Invalid mode '{doc['mode']}' in {toml_path}")
+				store.mode = doc["mode"]
+			uib_anchor_enabled = bool(doc.get("uib_anchor", True))
+			local_anchors = _load_anchors(toml_path, doc)
+		else:
+			shipped_anchors = _load_anchors(toml_path, doc)
+		store.revoked_fingerprints.update(fingerprint.lower() for fingerprint in doc.get("revoked", {}).get("fingerprints", []))
+	if uib_anchor_enabled:
+		store.trusted_roots.extend(shipped_anchors)
+	store.trusted_roots.extend(local_anchors)
 	return store
