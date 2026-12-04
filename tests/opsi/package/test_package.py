@@ -368,7 +368,7 @@ def test_extract_package_localboot(new_product_id: str | None) -> None:
 
 @pytest.mark.linux
 def test_extract_package_with_signature_file(tmp_path: Path) -> None:
-	# OTW16 package signing writes OPSI_SIGNATURE.json as the first member of the outer
+	# Package signing writes OPSI_SIGNATURE.json as the first member of the outer
 	# archive. extract_package_archive must skip it instead of treating it as an
 	# <OPSI|CLIENT_DATA|SERVER_DATA> archive to extract (it is plain JSON, not a tar/zstd
 	# archive, so attempting to extract it would fail).

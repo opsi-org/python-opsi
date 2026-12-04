@@ -22,14 +22,14 @@ PRIVATE_KEY_CIPHER = "DES3"
 CA_KEY_BITS = 4096
 SERVER_KEY_BITS = 4096
 
-# OTW16 package signing (opsi.opsi.package.signing) uses a dedicated EC P-256 CA hierarchy,
+# Package signing (opsi.opsi.package._signing) uses a dedicated EC P-256 CA hierarchy,
 # independent of the RSA TLS CA above - see create_ca()/create_server_cert()'s path_length/
 # extended_key_usage/public_key parameters, added for that use case. Only this exact
-# algorithm/curve is accepted anywhere package signing is involved (OTW16 whitepaper 1.1).
+# algorithm/curve is accepted anywhere package signing is involved.
 REQUIRED_CURVE = ec.SECP256R1
 SIGNATURE_HASH_ALGORITHM = hashes.SHA256
 
-# uib's OID arc for package-signing purposes is not assigned yet (whitepaper "Offene Punkte").
+# uib's OID arc for package-signing purposes is not assigned yet (open point of the package signing spec).
 # Using a placeholder private-enterprise-number-style arc under a clearly marked TODO branch so
 # this is never mistaken for an officially registered value.
 OID_ARC_PLACEHOLDER = "1.3.6.1.4.1.99999.1"  # TODO: replace with uib's real assigned OID arc
