@@ -422,6 +422,42 @@ def test_load_trust_store_raises_on_invalid_mode(tmp_path: Path) -> None:
 		load_trust_store(None, toml_path)
 
 
+def test_load_trust_store_reads_required_methods_only_from_the_administrator(tmp_path: Path) -> None:
+	(tmp_path / "shipped.toml").write_text('required_methods = ["ECDSA-SHA384"]\n')
+	(tmp_path / "local.toml").write_text('required_methods = ["ML-DSA-87", "ML-DSA-87"]\n')
+
+	assert load_trust_store(tmp_path / "shipped.toml", None).required_methods == []
+	assert load_trust_store(tmp_path / "shipped.toml", tmp_path / "local.toml").required_methods == ["ML-DSA-87"]
+
+
+@pytest.mark.parametrize("value", ['["RSA"]', '"ML-DSA-87"'])
+def test_load_trust_store_raises_on_invalid_required_methods(tmp_path: Path, value: str) -> None:
+	toml_path = tmp_path / "trust.toml"
+	toml_path.write_text(f"required_methods = {value}\n")
+
+	with pytest.raises(SigningError, match="Invalid required_methods"):
+		load_trust_store(None, toml_path)
+
+
+def test_verify_signature_document_requires_a_valid_signature_of_each_required_method(signing_pki: SigningPki) -> None:
+	ml_dsa_cert, ml_dsa_key = signing_pki.issue_signer("ml-dsa signer", key=generate_signing_keypair(SigningAlgorithm.ML_DSA_87))
+	ecdsa_cert, ecdsa_key = signing_pki.issue_signer("ecdsa signer", key=generate_signing_keypair(SigningAlgorithm.ECDSA_SHA384))
+	trust_store = signing_pki.trust_store
+	trust_store.required_methods = ["ML-DSA-87"]
+
+	only_ecdsa = create_signature_document(_data(), ecdsa_key, [ecdsa_cert])
+	result = _verify(only_ecdsa, trust_store)
+	assert not result.valid
+	assert result.reason == "No valid signature of the required method ML-DSA-87"
+
+	both = create_signature_document(_data(), ecdsa_key, [ecdsa_cert])
+	add_signature_to_document(both, ml_dsa_key, [ml_dsa_cert])
+	assert _verify(both, trust_store).valid
+
+	trust_store.required_methods = []
+	assert _verify(only_ecdsa, trust_store).valid
+
+
 def test_load_trust_store_ignores_mode_and_uib_anchor_of_shipped_file(tmp_path: Path, signing_pki: SigningPki) -> None:
 	write_certs_to_file([signing_pki.root_cert], tmp_path / "uib.pem")
 	(tmp_path / "trust.toml").write_text('mode = "enforce"\nuib_anchor = false\n[[anchor]]\nname = "uib"\nfile = "uib.pem"\n')

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 import tomlkit
 from cryptography import x509
 
+from opsi.crypt.signing._algorithm import SigningAlgorithm
 from opsi.crypt.ssl import cert_fingerprint_sha256
 
 if TYPE_CHECKING:
@@ -47,11 +48,14 @@ class TrustStore:
 		Self-signed root certificates that are trusted.
 	revoked_fingerprints : set[str]
 		SHA-256 fingerprints (lower case hex) of revoked certificates.
+	required_methods : list[str]
+		Signature methods of which at least one entry must be valid. Empty: any method is sufficient.
 	"""
 
 	mode: SigningVerifyMode = "warn"
 	trusted_roots: list[Certificate] = field(default_factory=list)
 	revoked_fingerprints: set[str] = field(default_factory=set)
+	required_methods: list[str] = field(default_factory=list)
 
 	def is_revoked(self, cert: Certificate) -> bool:
 		"""Return `True` if the fingerprint of `cert` is on the revocation list."""
@@ -72,12 +76,14 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 
 	Anchors and revoked fingerprints of both files are merged. `mode` and `uib_anchor` only take
 	effect from the file of the administrator (`local`), so that an update cannot change them.
+	`required_methods` only takes effect from the file of the administrator as well.
 	`uib_anchor = false` drops the anchors of the shipped file. Missing files are ignored.
 
 	Expected shape per file::
 
 		mode = "warn"                     # "off" | "warn" | "enforce" - admin file only
 		uib_anchor = true                 # false disables the shipped anchor - admin file only
+		required_methods = []             # e.g. ["ML-DSA-87"] - admin file only
 		[[anchor]]
 		name = "my-vendor"
 		file = "my-vendor-root.pem"       # resolved relative to this trust.toml
@@ -94,7 +100,7 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 	Raises
 	------
 	SigningError
-		If the file of the administrator contains an invalid `mode`.
+		If the file of the administrator contains an invalid `mode` or invalid `required_methods`.
 	"""
 	store = TrustStore()
 	shipped_anchors: list[Certificate] = []
@@ -110,6 +116,10 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 					raise SigningError(f"Invalid mode '{doc['mode']}' in {toml_path}")
 				store.mode = doc["mode"]
 			uib_anchor_enabled = bool(doc.get("uib_anchor", True))
+			required_methods = doc.get("required_methods", [])
+			if not isinstance(required_methods, list) or any(method not in tuple(SigningAlgorithm) for method in required_methods):
+				raise SigningError(f"Invalid required_methods {required_methods!r} in {toml_path}")
+			store.required_methods = list(dict.fromkeys(required_methods))
 			local_anchors = _load_anchors(toml_path, doc)
 		else:
 			shipped_anchors = _load_anchors(toml_path, doc)

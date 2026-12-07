@@ -376,7 +376,7 @@ def verify_signature_document(
 	Verify the envelope of a signature document: `data.schema_version`, `data.type`, signatures and certificates.
 
 	Every signature entry is evaluated, so that all signers are reported. The document is valid
-	if at least one entry verifies. The content of `data` beyond `schema_version` and `type` is not checked.
+	if at least one entry verifies and, if `trust_store.required_methods` is set, at least one valid entry exists per required method. The content of `data` beyond `schema_version` and `type` is not checked.
 	`trust_store.mode` is not evaluated: the caller decides what to do with a failed verification.
 
 	Parameters
@@ -404,6 +404,7 @@ def verify_signature_document(
 	signed_by = None
 	reason = "No valid signature found"
 	signers: list[SignerInfo] = []
+	valid_methods: set[str] = set()
 	for entry in signatures:
 		# Entries of an unknown type or algorithm are skipped, they do not count as valid signatures.
 		if not isinstance(entry, dict) or entry.get("type") != SIGNING_SIGNATURE_TYPE:
@@ -444,11 +445,16 @@ def verify_signature_document(
 			reason = chain_reason
 			continue
 		info.valid = True
+		valid_methods.add(entry["signature_algorithm"])
 		if signed_by is None:
 			signed_by = info.identity
 
 	if signed_by is None:
 		return SignatureVerification(valid=False, reason=reason, signers=signers)
+	if missing_methods := [method for method in trust_store.required_methods if method not in valid_methods]:
+		return SignatureVerification(
+			valid=False, reason=f"No valid signature of the required method {', '.join(missing_methods)}", signers=signers
+		)
 	for info in signers:
 		if not info.valid:
 			logger.warning("Ignoring invalid signature of '%s': %s", info.identity, info.reason)
