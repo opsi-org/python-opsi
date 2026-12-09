@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import enum
 import re
-from collections.abc import Callable
+import stat
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,9 +55,10 @@ def create_package_content_file(
 	base_dir : Path
 		Directory to list and write the content file into.
 	links_as_links : bool, optional
-		List symlinks as links instead of following them.
+		In MD5 mode, list symlinks as links instead of following them.
 	hash_algorithm : FileHashAlgorithm or str, optional
-		Algorithm used for file entries, defaulting to MD5.
+		Algorithm used for file entries, defaulting to MD5. BLAKE3 mode
+		requires a complete listing and currently does not support symlinks.
 
 	Returns
 	-------
@@ -64,6 +66,17 @@ def create_package_content_file(
 		Path to the generated content file.
 	"""
 	hash_algorithm = FileHashAlgorithm(hash_algorithm)
+	strict = hash_algorithm == FileHashAlgorithm.BLAKE3
+
+	def raise_walk_error(error: OSError) -> None:
+		"""Propagate a traversal error instead of skipping a directory."""
+		raise error
+
+	def walk_strict() -> Iterator[Path]:
+		"""Yield all paths without suppressing directory traversal errors."""
+		for root, directories, files in base_dir.walk(on_error=raise_walk_error):
+			for name in (*directories, *files):
+				yield root / name
 
 	def handle_directory(path: Path) -> PackageContentFileEntry:
 		"""Build a directory entry."""
@@ -101,9 +114,20 @@ def create_package_content_file(
 	lines = []
 
 	try:
-		for path in base_dir.rglob("*", recurse_symlinks=not links_as_links):
+		paths = walk_strict() if strict else base_dir.rglob("*", recurse_symlinks=not links_as_links)
+		for path in paths:
 			try:
-				if path.is_symlink() and links_as_links:
+				if strict:
+					mode = path.lstat().st_mode
+					if stat.S_ISDIR(mode):
+						entry = handle_directory(path)
+					elif stat.S_ISREG(mode):
+						entry = handle_file(path)
+					elif stat.S_ISLNK(mode):
+						raise ValueError("Symlinks are not supported in BLAKE3 lists")
+					else:
+						raise ValueError("Expected a regular file or directory")
+				elif path.is_symlink() and links_as_links:
 					entry = handle_symlink(path)
 				elif path.is_dir():
 					entry = handle_directory(path)
@@ -118,6 +142,8 @@ def create_package_content_file(
 
 				lines.append(f"{entry.type.file_value} '{entry.filename.replace("'", "\\'")}' {entry.size}{additional}")
 			except Exception as err:
+				if strict:
+					raise RuntimeError(f"Failed to list '{path}': {err}") from err
 				logger.warning(err, exc_info=True)
 
 		lines.sort()

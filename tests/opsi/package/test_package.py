@@ -14,6 +14,7 @@ from os import symlink
 from pathlib import Path
 from shutil import copy
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -935,6 +936,19 @@ def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path
 	content_file = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
 
 	assert content_file.read_text(encoding="utf-8") == ("f 'empty' 0 af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n")
+
+
+@pytest.mark.parametrize("operation", ("listing", "hashing"))
+def test_create_package_content_file_blake3_fails_without_writing_partial_list(tmp_path: Path, operation: str) -> None:
+	"""An error while preparing a BLAKE3 list must abort generation."""
+	(tmp_path / "bootfile").touch()
+	target = "os.scandir" if operation == "listing" else "opsi.opsi.package._associated_files.hash_file"
+
+	with patch(target, side_effect=PermissionError(f"{operation} denied")):
+		with pytest.raises(RuntimeError, match=f"{operation} denied"):
+			create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert not (tmp_path / f"{tmp_path.name}.files").exists()
 
 
 @pytest.mark.parametrize(
