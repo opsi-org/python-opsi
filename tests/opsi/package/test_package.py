@@ -997,6 +997,28 @@ def test_package_content_file_blake3_round_trip_preserves_headerless_format(tmp_
 	]
 
 
+@pytest.mark.posix
+@pytest.mark.parametrize("links_as_links", (False, True))
+def test_create_package_content_file_blake3_lists_internal_aliases_as_files(tmp_path: Path, links_as_links: bool) -> None:
+	"""An alias and a chain of aliases use the resolved file's size and digest."""
+	assets = tmp_path / "assets"
+	assets.mkdir()
+	(assets / "image").write_bytes(b"abc")
+	(assets / "alias").symlink_to("image")
+	(tmp_path / "boot-alias").symlink_to("assets/../assets/alias")
+	digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+	manifest = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3, links_as_links=links_as_links)
+	entries = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert entries == [
+		PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename="assets"),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/alias", size=3, blake3sum=digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/image", size=3, blake3sum=digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="boot-alias", size=3, blake3sum=digest),
+	]
+
+
 def test_create_package_content_file_md5_skips_file_on_hash_error(tmp_path: Path) -> None:
 	"""The default writer still warns and lists the remaining files after a hash error."""
 	(tmp_path / "good").touch()

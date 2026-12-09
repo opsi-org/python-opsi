@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import enum
+import os
 import re
 import stat
 from collections.abc import Callable, Iterator
@@ -44,6 +45,55 @@ class PackageContentFileEntry:
 	blake3sum: str | None = None
 
 
+def _resolve_boot_alias(base_dir: Path, alias: Path) -> Path:
+	"""Resolve a Boot symlink without stepping outside the product tree."""
+	current = base_dir
+	mode = stat.S_IFDIR
+	pending: list[str | Path] = list(reversed(alias.relative_to(base_dir).parts))
+	active_links: set[Path] = set()
+	while pending:
+		part = pending.pop()
+		if isinstance(part, Path):
+			active_links.remove(part)
+			continue
+		if not stat.S_ISDIR(mode):
+			raise ValueError(f"Broken symlink target: '{current}' is not a directory")
+		if part in ("", "."):
+			continue
+		if part == "..":
+			if current == base_dir:
+				raise ValueError("Symlink target leaves the Boot product tree")
+			current = current.parent
+			continue
+
+		candidate = current / part
+		try:
+			candidate_mode = candidate.lstat().st_mode
+		except (FileNotFoundError, NotADirectoryError) as err:
+			raise ValueError(f"Broken symlink target: '{candidate}'") from err
+		if not stat.S_ISLNK(candidate_mode):
+			current, mode = candidate, candidate_mode
+			continue
+
+		if candidate in active_links:
+			raise ValueError(f"Cyclic symlink through '{candidate}'")
+		target = os.readlink(candidate)
+		if Path(target).anchor:
+			raise ValueError(f"Symlink '{candidate}' has an absolute or anchored target: {target!r}")
+		if os.altsep:
+			target = target.replace(os.altsep, os.sep)
+		# Keep dot and trailing separator components, and track each link only while expanding its target.
+		active_links.add(candidate)
+		pending.append(candidate)
+		pending.extend(reversed(target.split(os.sep)))
+
+	if stat.S_ISDIR(mode):
+		raise ValueError(f"Symlink target is a directory: '{current}'")
+	if not stat.S_ISREG(mode):
+		raise ValueError(f"Symlink target is not a regular file: '{current}'")
+	return current
+
+
 def create_package_content_file(
 	base_dir: Path, *, links_as_links: bool = True, hash_algorithm: FileHashAlgorithm | str = FileHashAlgorithm.MD5
 ) -> Path:
@@ -58,7 +108,8 @@ def create_package_content_file(
 		In MD5 mode, list symlinks as links instead of following them.
 	hash_algorithm : FileHashAlgorithm or str, optional
 		Algorithm used for file entries, defaulting to MD5. BLAKE3 mode
-		requires a complete listing and currently does not support symlinks.
+		requires a complete listing and includes only internal relative symlinks
+		to regular files, listed as files under their alias paths.
 
 	Returns
 	-------
@@ -83,11 +134,12 @@ def create_package_content_file(
 		logger.trace("Processing '%s' as directory", path)
 		return PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename=path.relative_to(base_dir).as_posix())
 
-	def handle_file(path: Path) -> PackageContentFileEntry:
+	def handle_file(path: Path, source: Path | None = None) -> PackageContentFileEntry:
 		"""Build an entry containing the file's size and selected digest."""
 		logger.trace("Processing '%s' as file", path)
-		size = path.stat().st_size
-		digest = hash_file(path, algorithm=hash_algorithm)
+		source = source if source is not None else path
+		size = source.stat().st_size
+		digest = hash_file(source, algorithm=hash_algorithm)
 		return PackageContentFileEntry(
 			type=PackageContentFileEntryType.FILE,
 			filename=path.relative_to(base_dir).as_posix(),
@@ -124,7 +176,7 @@ def create_package_content_file(
 					elif stat.S_ISREG(mode):
 						entry = handle_file(path)
 					elif stat.S_ISLNK(mode):
-						raise ValueError("Symlinks are not supported in BLAKE3 lists")
+						entry = handle_file(path, source=_resolve_boot_alias(base_dir, path))
 					else:
 						raise ValueError("Expected a regular file or directory")
 				elif path.is_symlink() and links_as_links:
