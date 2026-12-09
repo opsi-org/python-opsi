@@ -931,6 +931,27 @@ def test_parse_package_content_file_uses_selected_hash_algorithm(tmp_path: Path)
 		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
 
 
+@pytest.mark.parametrize(
+	("prefix", "digest"),
+	[
+		pytest.param("", "d41d8cd98f00b204e9800998ecf8427e", id="md5"),
+		pytest.param("f 'valid' 0 " + "a" * 64 + "\n", "d41d8cd98f00b204e9800998ecf8427e", id="mixed"),
+		pytest.param("", "a" * 63, id="short"),
+		pytest.param("", "a" * 65, id="long"),
+		pytest.param("", "a" * 63 + "g", id="non-hex"),
+		pytest.param("", "a" * 63 + "F", id="uppercase"),
+		pytest.param("", "", id="missing"),
+	],
+)
+def test_parse_package_content_file_blake3_rejects_invalid_digests(tmp_path: Path, prefix: str, digest: str) -> None:
+	"""An invalid digest rejects the whole manifest, even after a valid entry."""
+	content_file = tmp_path / "package.files"
+	content_file.write_text(f"{prefix}f 'invalid' 0 {digest}\n", encoding="utf-8")
+
+	with pytest.raises(ValueError, match="Invalid BLAKE3 digest.*invalid"):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
 def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
 	"""An explicit BLAKE3 selection changes the digest on disk."""
 	(tmp_path / "empty").touch()
