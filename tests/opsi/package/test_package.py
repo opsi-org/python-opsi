@@ -1019,6 +1019,37 @@ def test_create_package_content_file_blake3_lists_internal_aliases_as_files(tmp_
 	]
 
 
+@pytest.mark.posix
+@pytest.mark.parametrize(
+	("target", "reason"),
+	[
+		pytest.param(None, "absolute", id="absolute-even-inside-tree"),
+		pytest.param("../outside", "leaves the Boot product tree", id="external"),
+		pytest.param("../boot/image", "leaves the Boot product tree", id="leaves-and-reenters"),
+		pytest.param("missing", "Broken symlink target", id="broken"),
+		pytest.param("missing/../image", "Broken symlink target", id="missing-intermediate-component"),
+		pytest.param("image/", "Broken symlink target", id="file-with-trailing-separator"),
+		pytest.param("alias/child", "Cyclic symlink", id="cycle"),
+		pytest.param("assets", "target is a directory", id="directory"),
+	],
+)
+def test_create_package_content_file_blake3_rejects_unsafe_aliases(tmp_path: Path, target: str | None, reason: str) -> None:
+	"""An invalid alias identifies the offending path and prevents manifest generation."""
+	boot_dir = tmp_path / "boot"
+	boot_dir.mkdir()
+	(boot_dir / "assets").mkdir()
+	(boot_dir / "image").touch()
+	(tmp_path / "outside").touch()
+	alias = boot_dir / "alias"
+	alias.symlink_to(target if target is not None else boot_dir / "image")
+
+	with pytest.raises(RuntimeError, match=reason) as error:
+		create_package_content_file(boot_dir, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert f"Failed to list '{alias}'" in str(error.value)
+	assert not (boot_dir / "boot.files").exists()
+
+
 def test_create_package_content_file_md5_skips_file_on_hash_error(tmp_path: Path) -> None:
 	"""The default writer still warns and lists the remaining files after a hash error."""
 	(tmp_path / "good").touch()
