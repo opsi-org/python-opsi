@@ -914,6 +914,20 @@ def test_parse_package_content_file_skips_unknown_entries_and_unescapes_values(t
 	assert "Unknown entry type 'x'" in stream.getvalue()
 
 
+def test_parse_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
+	"""Only the selected algorithm is used when parsing the file digest."""
+	content_file = tmp_path / "package.files"
+	digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+	content_file.write_text(f"f 'empty' 0 {digest}\n", encoding="utf-8")
+
+	entries = parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert entries == [PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="empty", blake3sum=digest)]
+	content_file.write_text("f 'empty' 0 d41d8cd98f00b204e9800998ecf8427e\n", encoding="utf-8")
+	with pytest.raises(ValueError, match="Invalid BLAKE3 digest.*empty"):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
 def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
 	"""An explicit BLAKE3 selection changes the digest on disk."""
 	(tmp_path / "empty").touch()

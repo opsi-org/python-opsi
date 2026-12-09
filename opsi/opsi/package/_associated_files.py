@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import enum
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,7 +129,9 @@ def create_package_content_file(
 	return package_content_file
 
 
-def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
+def parse_package_content_file(
+	file: Path, *, hash_algorithm: FileHashAlgorithm | str = FileHashAlgorithm.MD5
+) -> list[PackageContentFileEntry]:
 	"""
 	Parse a package content file into structured entries.
 
@@ -136,12 +139,16 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 	----------
 	file : Path
 		The package content file to parse.
+	hash_algorithm : FileHashAlgorithm or str, optional
+		Algorithm expected for file entries. MD5 mode preserves legacy parsing;
+		BLAKE3 mode requires a lowercase 256-bit hexadecimal digest in each file entry.
 
 	Returns
 	-------
 	list[PackageContentFileEntry]
 		The parsed package content entries in file order.
 	"""
+	hash_algorithm = FileHashAlgorithm(hash_algorithm)
 
 	def split_quoted_value(value: str) -> tuple[str, str]:
 		"""Split a quoted package content value from the remaining line content."""
@@ -175,6 +182,8 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 			try:
 				entry_type_str, remaining = stripped_line.split(None, 1)
 			except ValueError:
+				if hash_algorithm == FileHashAlgorithm.BLAKE3:
+					raise ValueError(f"Invalid entry in package content file '{file}': {stripped_line!r}") from None
 				logger.warning("Skipping invalid line in package content file '%s': %s", file, stripped_line)
 				continue
 
@@ -193,9 +202,15 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 			additional = additional if separator else ""
 			target = None
 			md5 = None
+			blake3 = None
 
 			if entry_type == PackageContentFileEntryType.FILE:
-				md5 = additional
+				if hash_algorithm == FileHashAlgorithm.BLAKE3:
+					if not re.fullmatch(r"[0-9a-f]{64}", additional):
+						raise ValueError(f"Invalid BLAKE3 digest in package content file '{file}' for '{filename}': {additional!r}")
+					blake3 = additional
+				else:
+					md5 = additional
 			elif entry_type == PackageContentFileEntryType.SYMLINK:
 				target, remaining = split_quoted_value(additional)
 				if remaining:
@@ -208,6 +223,7 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 					size=size,
 					target=target,
 					md5sum=md5,
+					blake3sum=blake3,
 				)
 			)
 
