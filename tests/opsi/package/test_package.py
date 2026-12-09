@@ -3,6 +3,8 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 import base64
 import datetime
 import io
@@ -944,11 +946,56 @@ def test_create_package_content_file_blake3_fails_without_writing_partial_list(t
 	(tmp_path / "bootfile").touch()
 	target = "os.scandir" if operation == "listing" else "opsi.opsi.package._associated_files.hash_file"
 
-	with patch(target, side_effect=PermissionError(f"{operation} denied")):
-		with pytest.raises(RuntimeError, match=f"{operation} denied"):
-			create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	with patch(target, side_effect=PermissionError(f"{operation} denied")), pytest.raises(RuntimeError, match=f"{operation} denied"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
 
 	assert not (tmp_path / f"{tmp_path.name}.files").exists()
+
+
+def test_package_content_file_blake3_round_trip_preserves_headerless_format(tmp_path: Path) -> None:
+	"""BLAKE3 lists retain the existing path, quoting, and ordering rules."""
+	boot_dir = tmp_path / "example-netboot"
+	boot_dir.mkdir()
+	(boot_dir / "z empty").touch()
+	(boot_dir / "assets").mkdir()
+	(boot_dir / "assets" / "a'file").write_bytes(b"abc")
+	manifest = boot_dir / "example-netboot.files"
+	manifest.write_bytes(b"old manifest")
+	abc_digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+	empty_digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+	result = create_package_content_file(boot_dir, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	entries = parse_package_content_file(result, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert result == manifest
+	assert result.read_bytes() == (f"d 'assets' 0\nf 'assets/a\\'file' 3 {abc_digest}\nf 'z empty' 0 {empty_digest}\n".encode())
+	assert entries == [
+		PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename="assets"),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/a'file", size=3, blake3sum=abc_digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="z empty", blake3sum=empty_digest),
+	]
+
+
+def test_create_package_content_file_md5_skips_file_on_hash_error(tmp_path: Path) -> None:
+	"""The default writer still warns and lists the remaining files after a hash error."""
+	(tmp_path / "good").touch()
+	bad = tmp_path / "bad"
+	bad.touch()
+
+	def hash_or_fail(path: Path, algorithm: FileHashAlgorithm) -> str:
+		"""Simulate a hash failure for one file only."""
+		if path == bad:
+			raise PermissionError("hash denied")
+		return hash_file(path, algorithm)
+
+	with (
+		patch("opsi.opsi.package._associated_files.hash_file", side_effect=hash_or_fail),
+		log_stream(LOG_WARNING, format="%(message)s") as stream,
+	):
+		result = create_package_content_file(tmp_path)
+
+	assert "hash denied" in stream.getvalue()
+	assert result.read_bytes() == b"f 'good' 0 d41d8cd98f00b204e9800998ecf8427e\n"
 
 
 @pytest.mark.parametrize(
