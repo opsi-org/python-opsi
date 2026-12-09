@@ -3,6 +3,8 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 import enum
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from pyzsync import create_zsync_file
 
-from opsi.crypt.hash import hash_file
+from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.logging import get_logger
 from opsi.util.pattern import MappedStrEnum
 
@@ -37,23 +39,51 @@ class PackageContentFileEntry:
 	size: int = 0
 	target: str | None = None
 	md5sum: str | None = None
+	blake3sum: str | None = None
 
 
-def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) -> Path:
+def create_package_content_file(
+	base_dir: Path, *, links_as_links: bool = True, hash_algorithm: FileHashAlgorithm | str = FileHashAlgorithm.MD5
+) -> Path:
+	"""
+	Write a headerless package content list.
+
+	Parameters
+	----------
+	base_dir : Path
+		Directory to list and write the content file into.
+	links_as_links : bool, optional
+		List symlinks as links instead of following them.
+	hash_algorithm : FileHashAlgorithm or str, optional
+		Algorithm used for file entries, defaulting to MD5.
+
+	Returns
+	-------
+	Path
+		Path to the generated content file.
+	"""
+	hash_algorithm = FileHashAlgorithm(hash_algorithm)
+
 	def handle_directory(path: Path) -> PackageContentFileEntry:
+		"""Build a directory entry."""
 		logger.trace("Processing '%s' as directory", path)
 		return PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename=path.relative_to(base_dir).as_posix())
 
 	def handle_file(path: Path) -> PackageContentFileEntry:
+		"""Build an entry containing the file's size and selected digest."""
 		logger.trace("Processing '%s' as file", path)
+		size = path.stat().st_size
+		digest = hash_file(path, algorithm=hash_algorithm)
 		return PackageContentFileEntry(
 			type=PackageContentFileEntryType.FILE,
 			filename=path.relative_to(base_dir).as_posix(),
-			size=path.stat().st_size,
-			md5sum=hash_file(path, algorithm="md5"),
+			size=size,
+			md5sum=digest if hash_algorithm == FileHashAlgorithm.MD5 else None,
+			blake3sum=digest if hash_algorithm == FileHashAlgorithm.BLAKE3 else None,
 		)
 
 	def handle_symlink(path: Path) -> PackageContentFileEntry:
+		"""Build a symlink entry using the legacy target notation."""
 		logger.trace("Processing '%s' as symlink", path)
 		target = path.resolve()
 		if target.is_relative_to(base_dir):
@@ -82,8 +112,8 @@ def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) 
 				additional = ""
 				if entry.target:
 					additional = f" '{entry.target.replace("'", "\\'")}'"
-				elif entry.md5sum:
-					additional = f" {entry.md5sum}"
+				elif digest := entry.md5sum or entry.blake3sum:
+					additional = f" {digest}"
 
 				lines.append(f"{entry.type.file_value} '{entry.filename.replace("'", "\\'")}' {entry.size}{additional}")
 			except Exception as err:

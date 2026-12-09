@@ -914,6 +914,15 @@ def test_parse_package_content_file_skips_unknown_entries_and_unescapes_values(t
 	assert "Unknown entry type 'x'" in stream.getvalue()
 
 
+def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
+	"""An explicit BLAKE3 selection changes the digest on disk."""
+	(tmp_path / "empty").touch()
+
+	content_file = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert content_file.read_text(encoding="utf-8") == ("f 'empty' 0 af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n")
+
+
 @pytest.mark.parametrize(
 	"progress",
 	(True, False),
