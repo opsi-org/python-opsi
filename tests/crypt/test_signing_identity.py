@@ -10,8 +10,6 @@ Tests for the signing identity of opsi.crypt.signing
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -31,8 +29,6 @@ from opsi.crypt.signing._identity import (
 	SIGNING_KEY_FILE_NAME,
 	SIGNING_PASSPHRASE_ENV,
 	SIGNING_PASSPHRASE_FILE_ENV,
-	_restrict_to_current_user_windows,
-	_windows_acl_violations,
 )
 from opsi.crypt.signing._signer import ExternalCommandSigner, KeySigner
 from opsi.crypt.signing._signing import check_signature_entry, create_signature_document
@@ -305,77 +301,15 @@ def test_save_signing_identity_rejects_key_of_a_method_that_is_not_allowed(tmp_p
 		save_signing_identity(ec.generate_private_key(ec.SECP256R1()), [cert], tmp_path / "signing")
 
 
-def _fake_win32(dacl_aces: list[tuple[int, str]] | None, user_sid: str = "S-1-5-21-1-2-3-1001") -> dict[str, Any]:
-	"""Fake pywin32 modules. `dacl_aces` are the ACEs of the file as pairs of the ACE type and the SID, `None` is no ACL."""
-	dacl = None
-	if dacl_aces is not None:
-		dacl = MagicMock()
-		dacl.GetAceCount.return_value = len(dacl_aces)
-		dacl.GetAce.side_effect = lambda index: ((dacl_aces[index][0], 0), 0, dacl_aces[index][1])
-	descriptor = MagicMock()
-	descriptor.GetSecurityDescriptorDacl.return_value = dacl
-	win32security = SimpleNamespace(
-		DACL_SECURITY_INFORMATION=4,
-		PROTECTED_DACL_SECURITY_INFORMATION=0x80000000,
-		ACCESS_ALLOWED_ACE_TYPE=0,
-		ACCESS_DENIED_ACE_TYPE=1,
-		TOKEN_QUERY=8,
-		TokenUser=1,
-		ACL_REVISION=2,
-		SE_FILE_OBJECT=1,
-		GetFileSecurity=MagicMock(return_value=descriptor),
-		OpenProcessToken=MagicMock(),
-		GetTokenInformation=MagicMock(return_value=(user_sid,)),
-		ConvertSidToStringSid=lambda sid: sid,
-		ConvertStringSidToSid=lambda sid: sid,
-		ACL=MagicMock(),
-		SetNamedSecurityInfo=MagicMock(),
-	)
-	return {
-		"win32security": win32security,
-		"win32api": SimpleNamespace(GetCurrentProcess=MagicMock()),
-		"ntsecuritycon": SimpleNamespace(FILE_ALL_ACCESS=0x1F01FF),
-	}
-
-
-@pytest.mark.parametrize(
-	("aces", "expected"),
-	[
-		([(0, "S-1-5-21-1-2-3-1001"), (0, "S-1-5-18"), (0, "S-1-5-32-544")], []),
-		([(0, "S-1-5-21-1-2-3-1001"), (0, "S-1-1-0"), (0, "S-1-5-32-545")], ["S-1-1-0", "S-1-5-32-545"]),
-		([(0, "S-1-5-21-1-2-3-1001"), (1, "S-1-1-0")], []),
-		(None, ["everyone (no access control list)"]),
-	],
-	ids=["only-allowed", "other-principals", "deny-entry-is-fine", "no-acl"],
-)
-def test_windows_acl_violations_lists_principals_that_are_not_allowed(aces: list[tuple[int, str]] | None, expected: list[str]) -> None:
-	with patch.dict(sys.modules, _fake_win32(aces)):
-		assert _windows_acl_violations(Path("C:\\signing\\signing-key.pem")) == expected
-
-
 def test_load_signing_identity_rejects_windows_acl_that_is_too_open(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
 
 	with (
 		patch("opsi.crypt.signing._identity.is_windows", return_value=True),
-		patch("opsi.crypt.signing._identity._windows_acl_violations", return_value=["S-1-1-0"]),
+		patch("opsi.crypt.signing._identity.windows_acl_violations", return_value=["S-1-1-0"]),
 		pytest.raises(SigningError, match="is accessible for: S-1-1-0"),
 	):
 		load_signing_identity(directory)
-
-
-def test_restrict_to_current_user_windows_sets_a_protected_acl_for_the_user_and_the_system() -> None:
-	modules = _fake_win32([])
-	win32security = modules["win32security"]
-
-	with patch.dict(sys.modules, modules):
-		_restrict_to_current_user_windows(Path("C:\\signing"))
-
-	dacl = win32security.ACL.return_value
-	assert [call.args[2] for call in dacl.AddAccessAllowedAce.call_args_list] == ["S-1-5-21-1-2-3-1001", "S-1-5-18"]
-	flags = win32security.SetNamedSecurityInfo.call_args.args[2]
-	assert flags & win32security.PROTECTED_DACL_SECURITY_INFORMATION
-	assert win32security.SetNamedSecurityInfo.call_args.args[5] is dacl
 
 
 @posix_only
@@ -385,7 +319,9 @@ def test_save_signing_identity_restricts_the_acl_on_windows(tmp_path: Path, sign
 
 	with (
 		patch("opsi.crypt.signing._identity.is_windows", return_value=True),
-		patch("opsi.crypt.signing._identity._restrict_to_current_user_windows", side_effect=restricted.append),
+		patch("opsi.crypt.signing._identity.restrict_to_current_user_windows", side_effect=restricted.append),
+		patch("opsi.system.file.operation._private.is_windows", return_value=True),
+		patch("opsi.system.file.operation._private.restrict_to_current_user_windows", side_effect=restricted.append),
 	):
 		directory = save_signing_identity(key, [cert], tmp_path / "signing", passphrase="secret")
 

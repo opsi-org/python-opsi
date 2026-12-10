@@ -5,5 +5,6 @@
 
 from opsi.system.file.operation._delete import delete
 from opsi.system.file.operation._link import get_link_target, link
+from opsi.system.file.operation._private import write_private_file
 
-__all__ = ["delete", "get_link_target", "link"]
+__all__ = ["delete", "get_link_target", "link", "write_private_file"]

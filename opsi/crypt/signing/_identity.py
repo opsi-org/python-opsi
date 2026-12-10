@@ -14,7 +14,6 @@ The signing identity of a user: certificate chain and key source in the director
 from __future__ import annotations
 
 import os
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +28,8 @@ from opsi.crypt.signing._signer import SIGNING_EXTERNAL_COMMAND_TIMEOUT, Externa
 from opsi.crypt.signing._trust import SigningError
 from opsi.crypt.ssl import as_pem
 from opsi.logging import get_logger
+from opsi.system.file.operation import write_private_file
+from opsi.system.file.operation._private import restrict_to_current_user_windows, windows_acl_violations
 from opsi.system.info import is_windows
 
 if TYPE_CHECKING:
@@ -44,8 +45,6 @@ SIGNING_CONFIG_FILE_NAME = "signing.toml"
 SIGNING_PASSPHRASE_ENV = "OPSI_SIGNING_PASSPHRASE"
 SIGNING_PASSPHRASE_FILE_ENV = "OPSI_SIGNING_PASSPHRASE_FILE"
 SIGNING_MAX_CERTS_IN_FILE = 3
-_WINDOWS_SYSTEM_SID = "S-1-5-18"
-_WINDOWS_ADMINISTRATORS_SID = "S-1-5-32-544"
 
 
 @dataclass(slots=True, frozen=True)
@@ -80,56 +79,10 @@ def get_signing_dir() -> Path:
 	return base / "opsi" / "signing"
 
 
-def _current_user_sid(win32api: Any, win32security: Any) -> str:
-	token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
-	return win32security.ConvertSidToStringSid(win32security.GetTokenInformation(token, win32security.TokenUser)[0])
-
-
-def _windows_acl_violations(path: Path) -> list[str]:
-	"""Return the principals that are not allowed to have access to `path`. Only the user, the system and the administrators are."""
-	import win32api  # ty: ignore[import-not-found]
-	import win32security  # ty: ignore[import-not-found]
-
-	descriptor = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
-	dacl = descriptor.GetSecurityDescriptorDacl()
-	if dacl is None:
-		return ["everyone (no access control list)"]
-	allowed = {_current_user_sid(win32api, win32security), _WINDOWS_SYSTEM_SID, _WINDOWS_ADMINISTRATORS_SID}
-	violations = []
-	for index in range(dacl.GetAceCount()):
-		(ace_type, _flags), _mask, sid = dacl.GetAce(index)
-		sid_string = win32security.ConvertSidToStringSid(sid)
-		if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE and sid_string not in allowed:
-			violations.append(sid_string)
-	return violations
-
-
-def _restrict_to_current_user_windows(path: Path) -> None:
-	"""Remove all inherited and other permissions of `path`. Only the user and the system have access."""
-	import ntsecuritycon  # ty: ignore[import-not-found]
-	import win32api  # ty: ignore[import-not-found]
-	import win32security  # ty: ignore[import-not-found]
-
-	user_sid = win32security.ConvertStringSidToSid(_current_user_sid(win32api, win32security))
-	system_sid = win32security.ConvertStringSidToSid(_WINDOWS_SYSTEM_SID)
-	dacl = win32security.ACL()
-	dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, user_sid)
-	dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, system_sid)
-	win32security.SetNamedSecurityInfo(
-		str(path),
-		win32security.SE_FILE_OBJECT,
-		win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
-		None,
-		None,
-		dacl,
-		None,
-	)
-
-
 def _check_permissions(path: Path, description: str, *, allow_open_permissions: bool) -> None:
 	"""Check that only the user has access to `path`. Raise `SigningError` or only warn if `allow_open_permissions`."""
 	if is_windows():
-		violations = _windows_acl_violations(path)
+		violations = windows_acl_violations(path)
 		problem = f"{description} '{path}' is accessible for: {', '.join(violations)}" if violations else ""
 	else:
 		stat = path.stat()
@@ -286,24 +239,11 @@ def load_signing_identity(
 	return SigningIdentity(signer=KeySigner(key), cert_chain=cert_chain)
 
 
-def _write_private_file(path: Path, content: bytes, *, overwrite: bool) -> None:
-	"""Create `path` atomically, readable only for the user from the beginning."""
-	temp_path = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-	descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _save_private_file(path: Path, content: bytes, *, overwrite: bool) -> None:
 	try:
-		with os.fdopen(descriptor, "wb") as file:
-			file.write(content)
-		if is_windows():
-			_restrict_to_current_user_windows(temp_path)
-		if overwrite:
-			os.replace(temp_path, path)
-		else:
-			try:
-				os.link(temp_path, path)
-			except FileExistsError as err:
-				raise SigningError(f"'{path}' already exists") from err
-	finally:
-		temp_path.unlink(missing_ok=True)
+		write_private_file(path, content, overwrite=overwrite)
+	except FileExistsError as err:
+		raise SigningError(f"'{path}' already exists") from err
 
 
 def save_signing_identity(
@@ -341,7 +281,7 @@ def save_signing_identity(
 	else:
 		directory.mkdir(mode=0o700, parents=True)
 		if is_windows():
-			_restrict_to_current_user_windows(directory)
+			restrict_to_current_user_windows(directory)
 		else:
 			directory.chmod(0o700)
 	if not overwrite:
@@ -351,6 +291,6 @@ def save_signing_identity(
 	if not passphrase:
 		logger.warning("The signing key is saved to '%s' without encryption", directory)
 	chain = [cert_chain[0], *(cert for cert in cert_chain[1:] if cert.issuer != cert.subject)]
-	_write_private_file(directory / SIGNING_KEY_FILE_NAME, as_pem(private_key, passphrase).encode("ascii"), overwrite=overwrite)
-	_write_private_file(directory / SIGNING_CERT_FILE_NAME, "".join(as_pem(cert) for cert in chain).encode("ascii"), overwrite=overwrite)
+	_save_private_file(directory / SIGNING_KEY_FILE_NAME, as_pem(private_key, passphrase).encode("ascii"), overwrite=overwrite)
+	_save_private_file(directory / SIGNING_CERT_FILE_NAME, "".join(as_pem(cert) for cert in chain).encode("ascii"), overwrite=overwrite)
 	return directory
