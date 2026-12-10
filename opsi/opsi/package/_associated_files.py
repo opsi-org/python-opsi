@@ -238,15 +238,23 @@ def parse_package_content_file(
 	file : Path
 		The package content file to parse.
 	hash_algorithm : FileHashAlgorithm or str, optional
-		Algorithm expected for file entries. MD5 mode preserves legacy parsing;
-		BLAKE3 mode requires a lowercase 256-bit hexadecimal digest in each file entry.
+		Algorithm expected for file entries. MD5 mode preserves legacy parsing.
+		BLAKE3 mode accepts only what the BLAKE3 writer emits: directory and file
+		entries with unique relative paths without empty, `.` or `..` components,
+		unsigned decimal sizes and a lowercase 256-bit hexadecimal digest in each file entry.
 
 	Returns
 	-------
 	list[PackageContentFileEntry]
 		The parsed package content entries in file order.
+
+	Raises
+	------
+	ValueError
+		If an entry is malformed or, in BLAKE3 mode, outside the accepted format.
 	"""
 	hash_algorithm = FileHashAlgorithm(hash_algorithm)
+	strict = hash_algorithm == FileHashAlgorithm.BLAKE3
 
 	def split_quoted_value(value: str) -> tuple[str, str]:
 		"""Split a quoted package content value from the remaining line content."""
@@ -271,6 +279,7 @@ def parse_package_content_file(
 		return value[1:quote_end].replace("\\'", "'"), remaining
 
 	entries = []
+	filenames: set[str] = set()
 	with file.open("r", encoding="utf-8") as file_handle:
 		for line in file_handle:
 			stripped_line = line.strip()
@@ -280,10 +289,13 @@ def parse_package_content_file(
 			try:
 				entry_type_str, remaining = stripped_line.split(None, 1)
 			except ValueError:
-				if hash_algorithm == FileHashAlgorithm.BLAKE3:
+				if strict:
 					raise ValueError(f"Invalid entry in package content file '{file}': {stripped_line!r}") from None
 				logger.warning("Skipping invalid line in package content file '%s': %s", file, stripped_line)
 				continue
+
+			if strict and entry_type_str not in ("d", "f"):
+				raise ValueError(f"Entry type {entry_type_str!r} is not allowed in BLAKE3 package content file '{file}'")
 
 			try:
 				entry_type = PackageContentFileEntryType(entry_type_str)
@@ -296,6 +308,18 @@ def parse_package_content_file(
 			if not size_value:
 				raise ValueError(f"Invalid entry in package content file '{file}': {stripped_line!r}")
 
+			if strict:
+				# Only canonical relative paths are safe for a consumer to join below its own root.
+				if any(part in ("", ".", "..") for part in filename.split("/")):
+					raise ValueError(f"Invalid path in package content file '{file}': {filename!r}")
+				if filename in filenames:
+					raise ValueError(f"Duplicate path in package content file '{file}': {filename!r}")
+				filenames.add(filename)
+				if not re.fullmatch(r"[0-9]+", size_value):
+					raise ValueError(f"Invalid size in package content file '{file}' for '{filename}': {size_value!r}")
+				if entry_type == PackageContentFileEntryType.DIRECTORY and additional:
+					raise ValueError(f"Invalid directory entry in package content file '{file}': {stripped_line!r}")
+
 			size = int(size_value)
 			additional = additional if separator else ""
 			target = None
@@ -303,7 +327,7 @@ def parse_package_content_file(
 			blake3 = None
 
 			if entry_type == PackageContentFileEntryType.FILE:
-				if hash_algorithm == FileHashAlgorithm.BLAKE3:
+				if strict:
 					if not re.fullmatch(r"[0-9a-f]{64}", additional):
 						raise ValueError(f"Invalid BLAKE3 digest in package content file '{file}' for '{filename}': {additional!r}")
 					blake3 = additional

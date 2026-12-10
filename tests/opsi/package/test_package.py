@@ -952,6 +952,50 @@ def test_parse_package_content_file_blake3_rejects_invalid_digests(tmp_path: Pat
 		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
 
 
+@pytest.mark.parametrize(
+	("content", "reason"),
+	[
+		pytest.param("f '../outside' 3 {digest}", "Invalid path", id="parent"),
+		pytest.param("f 'dir/../../outside' 3 {digest}", "Invalid path", id="nested-parent"),
+		pytest.param("f '/absolute' 3 {digest}", "Invalid path", id="absolute"),
+		pytest.param("f './file' 3 {digest}", "Invalid path", id="dot"),
+		pytest.param("f 'dir//file' 3 {digest}", "Invalid path", id="empty-component"),
+		pytest.param("d 'dir/' 0", "Invalid path", id="trailing-separator"),
+		pytest.param("f '' 3 {digest}", "Invalid path", id="empty"),
+		pytest.param("l 'alias' 0 'image'", "Entry type 'l' is not allowed", id="symlink"),
+		pytest.param("x 'unknown' 3 {digest}", "Entry type 'x' is not allowed", id="unknown-type"),
+		pytest.param("file 'file' 3 {digest}", "Entry type 'file' is not allowed", id="long-type-name"),
+		pytest.param("f 'file' -3 {digest}", "Invalid size", id="negative-size"),
+		pytest.param("f 'file' +3 {digest}", "Invalid size", id="signed-size"),
+		pytest.param("f 'file' 1_0 {digest}", "Invalid size", id="underscore-size"),
+		pytest.param("f 'file' 3 {digest}\nf 'file' 3 {digest}", "Duplicate path", id="duplicate"),
+		pytest.param("d 'dir' 0 extra", "Invalid directory entry", id="directory-with-extra-content"),
+	],
+)
+def test_parse_package_content_file_blake3_rejects_entries_the_writer_never_emits(tmp_path: Path, content: str, reason: str) -> None:
+	"""A BLAKE3 list is rejected as a whole if an entry leaves the format of the BLAKE3 writer."""
+	content_file = tmp_path / "package.files"
+	content_file.write_text(content.format(digest="a" * 64) + "\n", encoding="utf-8")
+
+	with pytest.raises(ValueError, match=reason):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
+def test_parse_package_content_file_md5_keeps_accepting_legacy_entries(tmp_path: Path) -> None:
+	"""The default reader still accepts entries that only the BLAKE3 reader rejects."""
+	content_file = tmp_path / "package.files"
+	md5 = "d41d8cd98f00b204e9800998ecf8427e"
+	content_file.write_text(f"f '../outside' 0 {md5}\nf '../outside' 0 {md5}\nl 'alias' 0 '/absolute'\n", encoding="utf-8")
+
+	entries = parse_package_content_file(content_file)
+
+	assert [(entry.type, entry.filename) for entry in entries] == [
+		(PackageContentFileEntryType.FILE, "../outside"),
+		(PackageContentFileEntryType.FILE, "../outside"),
+		(PackageContentFileEntryType.SYMLINK, "alias"),
+	]
+
+
 def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
 	"""An explicit BLAKE3 selection changes the digest on disk."""
 	(tmp_path / "empty").touch()
