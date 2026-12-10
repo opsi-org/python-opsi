@@ -134,12 +134,20 @@ def create_package_content_file(
 		logger.trace("Processing '%s' as directory", path)
 		return PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename=path.relative_to(base_dir).as_posix())
 
+	hashed_files: dict[Path, tuple[int, str]] = {}
+
 	def handle_file(path: Path, source: Path | None = None) -> PackageContentFileEntry:
 		"""Build an entry containing the file's size and selected digest."""
 		logger.trace("Processing '%s' as file", path)
 		source = source if source is not None else path
-		size = source.stat().st_size
-		digest = hash_file(source, algorithm=hash_algorithm)
+		if source in hashed_files:
+			size, digest = hashed_files[source]
+		else:
+			size = source.stat().st_size
+			digest = hash_file(source, algorithm=hash_algorithm)
+			if strict:
+				# Aliases resolve to the path of their target, so each target is read only once.
+				hashed_files[source] = (size, digest)
 		return PackageContentFileEntry(
 			type=PackageContentFileEntryType.FILE,
 			filename=path.relative_to(base_dir).as_posix(),

@@ -1050,6 +1050,22 @@ def test_create_package_content_file_blake3_rejects_unsafe_aliases(tmp_path: Pat
 	assert not (boot_dir / "boot.files").exists()
 
 
+@pytest.mark.posix
+def test_create_package_content_file_blake3_hashes_alias_target_once(tmp_path: Path) -> None:
+	"""Aliases reuse the size and digest of their target within one run."""
+	(tmp_path / "image").write_bytes(b"abc")
+	(tmp_path / "alias1").symlink_to("image")
+	(tmp_path / "alias2").symlink_to("alias1")
+	digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+	with patch("opsi.opsi.package._associated_files.hash_file", wraps=hash_file) as hash_mock:
+		manifest = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert hash_mock.call_count == 1
+	entries = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	assert [(entry.size, entry.blake3sum) for entry in entries] == [(3, digest)] * 3
+
+
 def test_create_package_content_file_md5_skips_file_on_hash_error(tmp_path: Path) -> None:
 	"""The default writer still warns and lists the remaining files after a hash error."""
 	(tmp_path / "good").touch()
