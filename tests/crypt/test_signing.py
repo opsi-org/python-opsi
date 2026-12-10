@@ -16,7 +16,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from opsi.crypt.signing import EKU_OPSI_PACKAGE, SigningAlgorithm, generate_signing_keypair, load_trust_store
+from opsi.crypt.signing import EKU_OPSI_PACKAGE, SigningAlgorithm, describe_signer_certificate, generate_signing_keypair, load_trust_store
 from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	add_signature_to_document,
@@ -532,6 +532,19 @@ def test_parse_signature_document_rejects_duplicate_keys_and_non_objects() -> No
 		parse_signature_document('{"data": {"a": 1, "a": 2}}')
 	with pytest.raises(TypeError):
 		parse_signature_document("[]")
+
+
+def test_describe_signer_certificate(signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer("tester")
+
+	info = describe_signer_certificate(cert)
+
+	assert info.identity == "CN=tester"
+	assert info.issuer == "CN=test root"
+	assert info.algorithm == signing_pki.algorithm
+	assert info.not_valid_before == cert.not_valid_before_utc
+	assert info.not_valid_after == cert.not_valid_after_utc
+	assert info.fingerprint == cert_fingerprint_sha256(cert)
 
 
 def test_check_signer_for_signing_returns_validity_and_warns_if_the_chain_expires_soon(signing_pki: SigningPki) -> None:

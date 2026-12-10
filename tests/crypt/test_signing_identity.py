@@ -25,6 +25,7 @@ from opsi.crypt.signing import (
 	get_pending_key_file,
 	get_signing_dir,
 	install_signing_identity,
+	load_cert_chain,
 	load_pending_key,
 	load_signing_identity,
 	save_pending_key,
@@ -473,3 +474,22 @@ def test_install_signing_identity_replaces_an_existing_identity(tmp_path: Path, 
 	install_signing_identity([cert], directory=tmp_path / "signing", key_file=key_file)
 
 	assert load_signing_identity(tmp_path / "signing").cert_chain == [cert]
+
+
+def test_load_cert_chain_ignores_roots_after_the_signer(tmp_path: Path, signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+	cert_file = tmp_path / "chain.pem"
+	cert_file.write_text(as_pem(cert) + as_pem(signing_pki.root_cert), encoding="ascii")
+
+	assert load_cert_chain(cert_file) == [cert]
+	assert load_cert_chain(str(cert_file)) == [cert]
+
+
+@pytest.mark.parametrize("content", [None, "", "not a certificate"], ids=["missing", "empty", "garbage"])
+def test_load_cert_chain_raises_if_the_file_is_not_usable(tmp_path: Path, content: str | None) -> None:
+	cert_file = tmp_path / "chain.pem"
+	if content is not None:
+		cert_file.write_text(content)
+
+	with pytest.raises(SigningError):
+		load_cert_chain(cert_file)

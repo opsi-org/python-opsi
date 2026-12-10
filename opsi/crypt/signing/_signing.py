@@ -38,7 +38,7 @@ from opsi.crypt.signing._algorithm import (
 )
 from opsi.crypt.signing._signer import Signer, as_signer
 from opsi.crypt.signing._trust import SigningError, TrustStore
-from opsi.crypt.ssl import format_signer_subject
+from opsi.crypt.ssl import cert_fingerprint_sha256, format_signer_name, format_signer_subject
 from opsi.logging import get_logger
 from opsi.serialization import json_encode
 
@@ -196,6 +196,47 @@ class SignerValidity:
 	identity: str
 	valid_until: datetime.datetime
 	expires_soon: bool
+
+
+@dataclass(slots=True, kw_only=True)
+class SignerCertificateInfo:
+	"""
+	What identifies a signer certificate and how long it is valid.
+
+	Attributes
+	----------
+	identity : str
+		The subject, see `format_signer_name`.
+	issuer : str
+		The issuer, as written in the certificate.
+	algorithm : SigningAlgorithm | None
+		The method of the key of the certificate, `None` if it is not an allowed one.
+	not_valid_before : datetime
+		The start of the validity.
+	not_valid_after : datetime
+		The end of the validity.
+	fingerprint : str
+		The SHA-256 fingerprint of the certificate, lower case hex, as used in the revocation list.
+	"""
+
+	identity: str
+	issuer: str
+	algorithm: SigningAlgorithm | None
+	not_valid_before: datetime.datetime
+	not_valid_after: datetime.datetime
+	fingerprint: str
+
+
+def describe_signer_certificate(cert: Certificate) -> SignerCertificateInfo:
+	"""Return the identity, issuer, method, validity and fingerprint of `cert` for display."""
+	return SignerCertificateInfo(
+		identity=format_signer_subject(cert),
+		issuer=format_signer_name(cert.issuer),
+		algorithm=get_key_algorithm(cert.public_key()),
+		not_valid_before=cert.not_valid_before_utc,
+		not_valid_after=cert.not_valid_after_utc,
+		fingerprint=cert_fingerprint_sha256(cert),
+	)
 
 
 def check_signer_for_signing(cert_chain: list[Certificate], required_eku: x509.ObjectIdentifier) -> SignerValidity:

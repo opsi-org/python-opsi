@@ -366,10 +366,15 @@ def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
 	return cert.fingerprint(hashes.SHA256()).hex().lower()
 
 
-def format_signer_subject(cert: x509.Certificate) -> str:
+def format_signer_name(name: x509.Name) -> str:
 	"""
-	Human-readable identity of a signer certificate - rfc4514_string() alone renders
+	Human-readable form of the name of a signer or its issuer - rfc4514_string() alone renders
 	emailAddress as the bare dotted OID (RFC 4514 defines no short name for it), which makes
 	two signers who only differ by email look identical at a glance.
 	"""
-	return cert.subject.rfc4514_string(attr_name_overrides={x509.NameOID.EMAIL_ADDRESS: "E"})
+	return name.rfc4514_string(attr_name_overrides={x509.NameOID.EMAIL_ADDRESS: "E"})
+
+
+def format_signer_subject(cert: x509.Certificate) -> str:
+	"""Human-readable identity of a signer certificate, see `format_signer_name`."""
+	return format_signer_name(cert.subject)

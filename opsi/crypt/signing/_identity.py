@@ -181,7 +181,19 @@ def _load_private_key(
 	return key, password  # ty: ignore[invalid-return-type]
 
 
-def _load_cert_chain(cert_file: Path) -> list[Certificate]:
+def load_cert_chain(cert_file: Path | str) -> list[Certificate]:
+	"""
+	Load the certificate chain of a signer from a PEM file: the signer certificate first, then intermediate certificates.
+
+	Root certificates after the first one are ignored, trust never comes from the file.
+
+	Raises
+	------
+	SigningError
+		If the file does not exist, contains no certificate, is not valid, or has more than
+		`SIGNING_MAX_CERTS_IN_FILE` certificates.
+	"""
+	cert_file = Path(cert_file)
 	if not cert_file.is_file():
 		raise SigningError(f"The signer certificate '{cert_file}' does not exist")
 	try:
@@ -239,7 +251,7 @@ def load_signing_identity(
 	config = _load_config(config_file, allow_open_permissions=allow_open_permissions)
 	key_config = config.get("key")
 	source = key_config.get("source", "file") if isinstance(key_config, dict) else "file"
-	cert_chain = _load_cert_chain(directory / SIGNING_CERT_FILE_NAME)
+	cert_chain = load_cert_chain(directory / SIGNING_CERT_FILE_NAME)
 	if source == "external":
 		return SigningIdentity(signer=_external_signer(config, config_file), cert_chain=cert_chain)
 	if source != "file":
