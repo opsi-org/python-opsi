@@ -9,6 +9,9 @@ The signing identity of a user: certificate chain and key source in the director
 - `signing-cert.pem`: PEM chain, the signer certificate first, then intermediate certificates
 - `signing-key.pem`: private key in PEM format, PKCS#8, preferably encrypted
 - `signing.toml`: optional configuration of the key source, see `load_signing_identity`
+
+The key of a certificate request waits in `signing-key-pending.pem` next to the directory until the certificate is
+installed, see `save_pending_key` and `install_signing_identity`.
 """
 
 from __future__ import annotations
@@ -22,9 +25,11 @@ import tomlkit
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from opsi.crypt.signing._algorithm import SigningAlgorithm, SigningPrivateKey, get_key_algorithm
 from opsi.crypt.signing._signer import SIGNING_EXTERNAL_COMMAND_TIMEOUT, ExternalCommandSigner, KeySigner, Signer
+from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE, SignerValidity, check_signer_for_signing
 from opsi.crypt.signing._trust import SigningError
 from opsi.crypt.ssl import as_pem
 from opsi.logging import get_logger
@@ -41,6 +46,7 @@ logger = get_logger("opsi.crypt.signing")
 
 SIGNING_CERT_FILE_NAME = "signing-cert.pem"
 SIGNING_KEY_FILE_NAME = "signing-key.pem"
+SIGNING_PENDING_KEY_FILE_NAME = "signing-key-pending.pem"
 SIGNING_CONFIG_FILE_NAME = "signing.toml"
 SIGNING_PASSPHRASE_ENV = "OPSI_SIGNING_PASSPHRASE"
 SIGNING_PASSPHRASE_FILE_ENV = "OPSI_SIGNING_PASSPHRASE_FILE"
@@ -148,7 +154,10 @@ def _resolve_passphrase(passphrase: str | Callable[[], str] | None) -> str:
 	)
 
 
-def _load_private_key(key_file: Path, passphrase: str | Callable[[], str] | None, *, allow_open_permissions: bool) -> SigningPrivateKey:
+def _load_private_key(
+	key_file: Path, passphrase: str | Callable[[], str] | None, *, allow_open_permissions: bool
+) -> tuple[SigningPrivateKey, str | None]:
+	"""Load a key. Return it with the passphrase that decrypted it, or `None` if the key is not encrypted."""
 	if not key_file.is_file():
 		raise SigningError(f"The signing key '{key_file}' does not exist")
 	_check_permissions(key_file, "The signing key", allow_open_permissions=allow_open_permissions)
@@ -160,16 +169,16 @@ def _load_private_key(key_file: Path, passphrase: str | Callable[[], str] | None
 		)
 	password = None
 	if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in data:
-		password = _resolve_passphrase(passphrase).encode("utf-8")
+		password = _resolve_passphrase(passphrase)
 	else:
 		logger.warning("The signing key '%s' is not encrypted", key_file)
 	try:
-		key = serialization.load_pem_private_key(data, password)
+		key = serialization.load_pem_private_key(data, password.encode("utf-8") if password else None)
 	except (ValueError, TypeError, UnsupportedAlgorithm) as err:
 		raise SigningError(f"Could not load the signing key '{key_file}': the passphrase is wrong or the key is invalid") from err
 	if get_key_algorithm(key) is None:
 		raise SigningError(f"The signing key '{key_file}' is not of an allowed method: {', '.join(SigningAlgorithm)}")
-	return key  # ty: ignore[invalid-return-type]
+	return key, password  # ty: ignore[invalid-return-type]
 
 
 def _load_cert_chain(cert_file: Path) -> list[Certificate]:
@@ -235,7 +244,7 @@ def load_signing_identity(
 		return SigningIdentity(signer=_external_signer(config, config_file), cert_chain=cert_chain)
 	if source != "file":
 		raise SigningError(f"Unknown key source '{source}' in '{config_file}', it must be 'file' or 'external'")
-	key = _load_private_key(directory / SIGNING_KEY_FILE_NAME, passphrase, allow_open_permissions=allow_open_permissions)
+	key, _ = _load_private_key(directory / SIGNING_KEY_FILE_NAME, passphrase, allow_open_permissions=allow_open_permissions)
 	return SigningIdentity(signer=KeySigner(key), cert_chain=cert_chain)
 
 
@@ -294,3 +303,135 @@ def save_signing_identity(
 	_save_private_file(directory / SIGNING_KEY_FILE_NAME, as_pem(private_key, passphrase).encode("ascii"), overwrite=overwrite)
 	_save_private_file(directory / SIGNING_CERT_FILE_NAME, "".join(as_pem(cert) for cert in chain).encode("ascii"), overwrite=overwrite)
 	return directory
+
+
+def get_pending_key_file() -> Path:
+	"""
+	Return the file in which the key of a certificate request waits until its certificate is installed.
+
+	The file is next to the signing directory, not in it. The signing directory only gets its restrictive permissions
+	when `save_signing_identity` creates it. Creating it earlier, with the default permissions, would make that
+	function reject it later.
+	"""
+	return get_signing_dir().parent / SIGNING_PENDING_KEY_FILE_NAME
+
+
+def save_pending_key(
+	private_key: SigningPrivateKey, passphrase: str | None = None, *, overwrite: bool = False, key_file: Path | str | None = None
+) -> Path:
+	"""
+	Save the key of a certificate request until its certificate is installed with `install_signing_identity`.
+
+	The file is created atomically with the permissions `0600` (on Windows only for the user). The key is encrypted
+	if `passphrase` is given, otherwise it is saved unencrypted.
+
+	Parameters
+	----------
+	private_key : SigningPrivateKey
+		The key.
+	passphrase : str, optional
+		The passphrase to encrypt the key with.
+	overwrite : bool, default: False
+		Replace an existing pending key.
+	key_file : Path | str, optional
+		The file. The default is `get_pending_key_file()`.
+
+	Returns
+	-------
+	Path : The file.
+
+	Raises
+	------
+	SigningError
+		If the key is not of an allowed method, or the file exists and `overwrite` is not set.
+	"""
+	if get_key_algorithm(private_key) is None:
+		raise SigningError(f"The key is not of an allowed method: {', '.join(SigningAlgorithm)}")
+	key_file = Path(key_file) if key_file else get_pending_key_file()
+	key_file.parent.mkdir(parents=True, exist_ok=True)
+	_save_private_file(key_file, as_pem(private_key, passphrase).encode("ascii"), overwrite=overwrite)
+	return key_file
+
+
+def load_pending_key(
+	passphrase: str | Callable[[], str] | None = None, *, key_file: Path | str | None = None
+) -> tuple[SigningPrivateKey, str | None]:
+	"""
+	Load the key saved with `save_pending_key`.
+
+	Parameters
+	----------
+	passphrase : str | Callable[[], str], optional
+		The passphrase of an encrypted key, or a function that asks for it. It is used in this order: a string,
+		the content of the file named in `OPSI_SIGNING_PASSPHRASE_FILE`, `OPSI_SIGNING_PASSPHRASE`, the function.
+		It is not used if the key is not encrypted.
+	key_file : Path | str, optional
+		The file. The default is `get_pending_key_file()`.
+
+	Returns
+	-------
+	tuple[SigningPrivateKey, str | None] : The key and the passphrase that decrypted it, `None` if it is not encrypted.
+
+	Raises
+	------
+	SigningError
+		If there is no pending key, the permissions are too open, or the passphrase is wrong.
+	"""
+	key_file = Path(key_file) if key_file else get_pending_key_file()
+	if not key_file.is_file():
+		raise SigningError(f"No pending signing key found at '{key_file}', create a certificate request first")
+	return _load_private_key(key_file, passphrase, allow_open_permissions=False)
+
+
+def install_signing_identity(
+	cert_chain: list[Certificate],
+	*,
+	passphrase: str | Callable[[], str] | None = None,
+	directory: Path | str | None = None,
+	key_file: Path | str | None = None,
+	required_eku: x509.ObjectIdentifier = EKU_OPSI_PACKAGE,
+) -> SignerValidity:
+	"""
+	Save the pending key and the issued certificate chain as the signing identity, and delete the pending key.
+
+	The certificate has to belong to the pending key. The signer certificate has to be valid now and to be usable
+	for `required_eku` (see `check_signer_for_signing`). A root certificate is refused as signer certificate.
+	The key keeps its passphrase. An existing signing identity is replaced.
+
+	Parameters
+	----------
+	cert_chain : list[Certificate]
+		The signer certificate first, then intermediate certificates.
+	passphrase : str | Callable[[], str], optional
+		The passphrase of the pending key, see `load_pending_key`.
+	directory : Path | str, optional
+		The directory of the signing identity. The default is `get_signing_dir()`.
+	key_file : Path | str, optional
+		The pending key. The default is `get_pending_key_file()`.
+	required_eku : ObjectIdentifier, default: EKU_OPSI_PACKAGE
+		The purpose that the signer certificate has to be authorized for.
+
+	Returns
+	-------
+	SignerValidity : The identity of the signer and the end of the validity of the chain.
+
+	Raises
+	------
+	SigningError
+		If the certificate cannot be installed, or there is no pending key.
+	"""
+	if not cert_chain:
+		raise SigningError("No certificate to install")
+	signer_cert = cert_chain[0]
+	if signer_cert.issuer == signer_cert.subject:
+		raise SigningError("The certificate is a root certificate, not a signer certificate")
+	validity = check_signer_for_signing(cert_chain, required_eku)
+	key_file = Path(key_file) if key_file else get_pending_key_file()
+	key, key_passphrase = load_pending_key(passphrase, key_file=key_file)
+	if signer_cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo) != key.public_key().public_bytes(
+		Encoding.DER, PublicFormat.SubjectPublicKeyInfo
+	):
+		raise SigningError(f"The certificate does not belong to the pending key '{key_file}'")
+	save_signing_identity(key, cert_chain, directory, passphrase=key_passphrase, overwrite=True)
+	key_file.unlink()
+	return validity

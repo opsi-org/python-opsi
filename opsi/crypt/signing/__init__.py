@@ -3,20 +3,38 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
-from opsi.crypt.signing._algorithm import SigningAlgorithm, generate_signing_keypair
-from opsi.crypt.signing._identity import SigningIdentity, get_signing_dir, load_signing_identity, save_signing_identity
-from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE
-from opsi.crypt.signing._trust import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
+from opsi.crypt.signing._algorithm import SigningAlgorithm, generate_signing_keypair, get_key_algorithm
+from opsi.crypt.signing._identity import (
+	SigningIdentity,
+	get_pending_key_file,
+	get_signing_dir,
+	install_signing_identity,
+	load_pending_key,
+	load_signing_identity,
+	save_pending_key,
+	save_signing_identity,
+)
+from opsi.crypt.signing._request import create_signing_request
+from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE, SignerValidity
+from opsi.crypt.signing._trust import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, SigningError, load_trust_store
 
 __all__ = [
 	"EKU_OPSI_PACKAGE",
 	"SIGNING_TRUST_LOCAL_FILE",
 	"SIGNING_TRUST_SHIPPED_FILE",
+	"SignerValidity",
 	"SigningAlgorithm",
+	"SigningError",
 	"SigningIdentity",
+	"create_signing_request",
 	"generate_signing_keypair",
+	"get_key_algorithm",
+	"get_pending_key_file",
 	"get_signing_dir",
+	"install_signing_identity",
+	"load_pending_key",
 	"load_signing_identity",
 	"load_trust_store",
+	"save_pending_key",
 	"save_signing_identity",
 ]

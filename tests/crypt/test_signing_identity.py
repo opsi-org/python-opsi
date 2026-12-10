@@ -7,20 +7,27 @@
 Tests for the signing identity of opsi.crypt.signing
 """
 
+import datetime
 import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from opsi.crypt.signing import (
 	SigningAlgorithm,
+	SigningError,
 	generate_signing_keypair,
+	get_pending_key_file,
 	get_signing_dir,
+	install_signing_identity,
+	load_pending_key,
 	load_signing_identity,
+	save_pending_key,
 	save_signing_identity,
 )
 from opsi.crypt.signing._identity import (
@@ -32,7 +39,6 @@ from opsi.crypt.signing._identity import (
 )
 from opsi.crypt.signing._signer import ExternalCommandSigner, KeySigner
 from opsi.crypt.signing._signing import check_signature_entry, create_signature_document
-from opsi.crypt.signing._trust import SigningError
 from opsi.crypt.ssl import as_pem
 from opsi.logging import LOG_WARNING
 from opsi.testing.helper import log_stream
@@ -328,3 +334,142 @@ def test_save_signing_identity_restricts_the_acl_on_windows(tmp_path: Path, sign
 	assert directory in restricted
 	assert len(restricted) == 3  # directory, key and certificate
 	assert os.path.exists(directory / SIGNING_KEY_FILE_NAME)
+
+
+def test_get_pending_key_file_is_next_to_the_signing_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+	monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+	monkeypatch.setenv("APPDATA", str(tmp_path))
+
+	assert get_pending_key_file() == get_signing_dir().parent / "signing-key-pending.pem"
+	assert get_pending_key_file().parent == get_signing_dir().parent
+
+
+@posix_only
+@pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
+def test_save_and_load_pending_key(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None) -> None:
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = tmp_path / "config" / "pending.pem"
+
+	assert save_pending_key(key, passphrase, key_file=key_file) == key_file
+	loaded, used_passphrase = load_pending_key(passphrase, key_file=key_file)
+
+	assert key_file.stat().st_mode & 0o777 == 0o600
+	assert (b"ENCRYPTED PRIVATE KEY" in key_file.read_bytes()) == bool(passphrase)
+	assert used_passphrase == passphrase
+	assert loaded.private_bytes(*_RAW_KEY) == key.private_bytes(*_RAW_KEY)
+
+
+_RAW_KEY = (serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+
+
+@posix_only
+def test_save_pending_key_replaces_a_file_only_with_overwrite(tmp_path: Path) -> None:
+	key_file = tmp_path / "pending.pem"
+	key_file.write_text("old")
+	key_file.chmod(0o644)
+	key = generate_signing_keypair()
+
+	with pytest.raises(SigningError, match="already exists"):
+		save_pending_key(key, key_file=key_file)
+	assert key_file.read_text() == "old"
+
+	save_pending_key(key, key_file=key_file, overwrite=True)
+	assert b"PRIVATE KEY" in key_file.read_bytes()
+	assert key_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_save_pending_key_rejects_key_of_a_method_that_is_not_allowed(tmp_path: Path) -> None:
+	with pytest.raises(SigningError, match="not of an allowed method"):
+		save_pending_key(ec.generate_private_key(ec.SECP256R1()), key_file=tmp_path / "pending.pem")
+	assert not (tmp_path / "pending.pem").exists()
+
+
+def test_load_pending_key_raises_if_there_is_none(tmp_path: Path) -> None:
+	with pytest.raises(SigningError, match="No pending signing key"):
+		load_pending_key(key_file=tmp_path / "pending.pem")
+
+
+@posix_only
+@pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
+def test_install_signing_identity(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None) -> None:
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = save_pending_key(key, passphrase, key_file=tmp_path / "pending.pem")
+	cert, _ = signing_pki.issue_signer(key=key)
+
+	validity = install_signing_identity(
+		[cert, signing_pki.root_cert], passphrase=lambda: passphrase or "", directory=tmp_path / "signing", key_file=key_file
+	)
+
+	assert validity.identity == "CN=test signer"
+	assert not key_file.exists()
+	identity = load_signing_identity(tmp_path / "signing", passphrase=passphrase)
+	assert identity.cert_chain == [cert]
+	doc = create_signature_document({"schema_version": 1, "type": "test"}, identity.signer, identity.cert_chain)
+	check_signature_entry(doc["signatures"][0], doc["data"])
+	assert (b"ENCRYPTED PRIVATE KEY" in (tmp_path / "signing" / SIGNING_KEY_FILE_NAME).read_bytes()) == bool(passphrase)
+
+
+@posix_only
+def test_install_signing_identity_does_not_ask_for_a_passphrase_of_an_unencrypted_key(tmp_path: Path, signing_pki: SigningPki) -> None:
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = save_pending_key(key, key_file=tmp_path / "pending.pem")
+	cert, _ = signing_pki.issue_signer(key=key)
+
+	def fail() -> str:
+		raise AssertionError("must not ask for a passphrase")
+
+	install_signing_identity([cert], passphrase=fail, directory=tmp_path / "signing", key_file=key_file)
+
+
+@posix_only
+@pytest.mark.parametrize(
+	("case", "message"),
+	[
+		("other_key", "does not belong to the pending key"),
+		("root", "root certificate"),
+		("expired", "not currently valid"),
+		("wrong_purpose", "not authorized"),
+		("empty", "No certificate"),
+	],
+)
+def test_install_signing_identity_refuses_and_keeps_the_pending_key(
+	tmp_path: Path, signing_pki: SigningPki, case: str, message: str
+) -> None:
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = save_pending_key(key, key_file=tmp_path / "pending.pem")
+	now = datetime.datetime.now(datetime.UTC)
+	chain = {
+		"other_key": lambda: [signing_pki.issue_signer()[0]],
+		"root": lambda: [signing_pki.root_cert],
+		"expired": lambda: [
+			signing_pki.issue_signer(key=key, validity=(now - datetime.timedelta(days=2), now - datetime.timedelta(days=1)))[0]
+		],
+		"wrong_purpose": lambda: [signing_pki.issue_signer(key=key, eku=x509.ObjectIdentifier("1.3.6.1.4.1.23807.1.1.99"))[0]],
+		"empty": list,
+	}[case]()
+
+	with pytest.raises(SigningError, match=message):
+		install_signing_identity(chain, directory=tmp_path / "signing", key_file=key_file)
+
+	assert key_file.exists()
+	assert not (tmp_path / "signing").exists()
+
+
+def test_install_signing_identity_requires_a_pending_key(tmp_path: Path, signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+
+	with pytest.raises(SigningError, match="No pending signing key"):
+		install_signing_identity([cert], directory=tmp_path / "signing", key_file=tmp_path / "pending.pem")
+
+
+@posix_only
+def test_install_signing_identity_replaces_an_existing_identity(tmp_path: Path, signing_pki: SigningPki) -> None:
+	old_cert, old_key = signing_pki.issue_signer("old signer")
+	save_signing_identity(old_key, [old_cert], tmp_path / "signing")
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = save_pending_key(key, key_file=tmp_path / "pending.pem")
+	cert, _ = signing_pki.issue_signer("new signer", key=key)
+
+	install_signing_identity([cert], directory=tmp_path / "signing", key_file=key_file)
+
+	assert load_signing_identity(tmp_path / "signing").cert_chain == [cert]
