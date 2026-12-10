@@ -1065,6 +1065,20 @@ def test_create_package_content_file_blake3_limits_alias_expansion(tmp_path: Pat
 
 
 @pytest.mark.posix
+@pytest.mark.parametrize("name", ["back\\", "new\nline", "carriage\rreturn", "dir\\/file"])
+def test_create_package_content_file_blake3_rejects_unrepresentable_paths(tmp_path: Path, name: str) -> None:
+	"""A path the list syntax cannot represent aborts generation instead of producing an unreadable list."""
+	path = tmp_path / name
+	path.parent.mkdir(exist_ok=True)
+	path.touch()
+
+	with pytest.raises(RuntimeError, match="cannot be represented"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert not (tmp_path / f"{tmp_path.name}.files").exists()
+
+
+@pytest.mark.posix
 def test_create_package_content_file_blake3_hashes_alias_target_once(tmp_path: Path) -> None:
 	"""Aliases reuse the size and digest of their target within one run."""
 	(tmp_path / "image").write_bytes(b"abc")

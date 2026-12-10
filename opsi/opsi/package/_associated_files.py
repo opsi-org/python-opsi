@@ -186,6 +186,10 @@ def create_package_content_file(
 		for path in paths:
 			try:
 				if strict:
+					# The reader splits entries at line breaks and treats a backslash before the closing quote as an escape.
+					name = path.relative_to(base_dir).as_posix()
+					if name.endswith("\\") or "\n" in name or "\r" in name:
+						raise ValueError("Path cannot be represented in a content list: line break or trailing backslash")
 					mode = path.lstat().st_mode
 					if stat.S_ISDIR(mode):
 						entry = handle_directory(path)
