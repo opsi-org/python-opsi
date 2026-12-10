@@ -3,18 +3,26 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 import enum
-from collections.abc import Callable
+import os
+import re
+import stat
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from pyzsync import create_zsync_file
 
-from opsi.crypt.hash import hash_file
+from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.logging import get_logger
 from opsi.util.pattern import MappedStrEnum
 
 logger = get_logger("opsi")
+
+# Same limit as path resolution in the Linux kernel
+BOOT_ALIAS_MAX_LINK_EXPANSIONS = 40
 
 
 class PackageContentFileEntryType(MappedStrEnum):
@@ -37,23 +45,127 @@ class PackageContentFileEntry:
 	size: int = 0
 	target: str | None = None
 	md5sum: str | None = None
+	blake3sum: str | None = None
 
 
-def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) -> Path:
+def _resolve_boot_alias(base_dir: Path, alias: Path) -> Path:
+	"""Resolve a Boot symlink without stepping outside the product tree."""
+	current = base_dir
+	mode = stat.S_IFDIR
+	pending: list[str | Path] = list(reversed(alias.relative_to(base_dir).parts))
+	active_links: set[Path] = set()
+	expansions = 0
+	while pending:
+		part = pending.pop()
+		if isinstance(part, Path):
+			active_links.remove(part)
+			continue
+		if not stat.S_ISDIR(mode):
+			raise ValueError(f"Broken symlink target: '{current}' is not a directory")
+		if part in ("", "."):
+			continue
+		if part == "..":
+			if current == base_dir:
+				raise ValueError("Symlink target leaves the Boot product tree")
+			current = current.parent
+			continue
+
+		candidate = current / part
+		try:
+			candidate_mode = candidate.lstat().st_mode
+		except (FileNotFoundError, NotADirectoryError) as err:
+			raise ValueError(f"Broken symlink target: '{candidate}'") from err
+		if not stat.S_ISLNK(candidate_mode):
+			current, mode = candidate, candidate_mode
+			continue
+
+		if candidate in active_links:
+			raise ValueError(f"Cyclic symlink through '{candidate}'")
+		# Nested directory links can otherwise multiply the work without forming a cycle.
+		expansions += 1
+		if expansions > BOOT_ALIAS_MAX_LINK_EXPANSIONS:
+			raise ValueError(f"Too many levels of symbolic links: more than {BOOT_ALIAS_MAX_LINK_EXPANSIONS} at '{candidate}'")
+		target = os.readlink(candidate)
+		if Path(target).anchor:
+			raise ValueError(f"Symlink '{candidate}' has an absolute or anchored target: {target!r}")
+		if os.altsep:
+			target = target.replace(os.altsep, os.sep)
+		# Keep dot and trailing separator components, and track each link only while expanding its target.
+		active_links.add(candidate)
+		pending.append(candidate)
+		pending.extend(reversed(target.split(os.sep)))
+
+	if stat.S_ISDIR(mode):
+		raise ValueError(f"Symlink target is a directory: '{current}'")
+	if not stat.S_ISREG(mode):
+		raise ValueError(f"Symlink target is not a regular file: '{current}'")
+	return current
+
+
+def create_package_content_file(
+	base_dir: Path, *, links_as_links: bool = True, hash_algorithm: FileHashAlgorithm | str = FileHashAlgorithm.MD5
+) -> Path:
+	"""
+	Write a headerless package content list.
+
+	Parameters
+	----------
+	base_dir : Path
+		Directory to list and write the content file into.
+	links_as_links : bool, optional
+		In MD5 mode, list symlinks as links instead of following them.
+	hash_algorithm : FileHashAlgorithm or str, optional
+		Algorithm used for file entries, defaulting to MD5. BLAKE3 mode
+		requires a complete listing and includes only internal relative symlinks
+		to regular files, listed as files under their alias paths.
+
+	Returns
+	-------
+	Path
+		Path to the generated content file.
+	"""
+	hash_algorithm = FileHashAlgorithm(hash_algorithm)
+	strict = hash_algorithm == FileHashAlgorithm.BLAKE3
+
+	def raise_walk_error(error: OSError) -> None:
+		"""Propagate a traversal error instead of skipping a directory."""
+		raise error
+
+	def walk_strict() -> Iterator[Path]:
+		"""Yield all paths without suppressing directory traversal errors."""
+		for root, directories, files in base_dir.walk(on_error=raise_walk_error):
+			for name in (*directories, *files):
+				yield root / name
+
 	def handle_directory(path: Path) -> PackageContentFileEntry:
+		"""Build a directory entry."""
 		logger.trace("Processing '%s' as directory", path)
 		return PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename=path.relative_to(base_dir).as_posix())
 
-	def handle_file(path: Path) -> PackageContentFileEntry:
+	hashed_files: dict[Path, tuple[int, str]] = {}
+
+	def handle_file(path: Path, source: Path | None = None) -> PackageContentFileEntry:
+		"""Build an entry containing the file's size and selected digest."""
 		logger.trace("Processing '%s' as file", path)
+		source = source if source is not None else path
+		if source in hashed_files:
+			size, digest = hashed_files[source]
+		else:
+			size = source.stat().st_size
+			digest = hash_file(source, algorithm=hash_algorithm)
+			if strict:
+				# Aliases resolve to the path of their target, so each target is read only once.
+				hashed_files[source] = (size, digest)
 		return PackageContentFileEntry(
 			type=PackageContentFileEntryType.FILE,
 			filename=path.relative_to(base_dir).as_posix(),
-			size=path.stat().st_size,
-			md5sum=hash_file(path, algorithm="md5"),
+			size=size,
+			md5sum=digest if hash_algorithm == FileHashAlgorithm.MD5 else None,
+			blake3sum=digest if hash_algorithm == FileHashAlgorithm.BLAKE3 else None,
 		)
 
 	def handle_symlink(path: Path) -> PackageContentFileEntry:
+		"""Build a symlink entry using the legacy target notation."""
 		logger.trace("Processing '%s' as symlink", path)
 		target = path.resolve()
 		if target.is_relative_to(base_dir):
@@ -70,9 +182,24 @@ def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) 
 	lines = []
 
 	try:
-		for path in base_dir.rglob("*", recurse_symlinks=not links_as_links):
+		paths = walk_strict() if strict else base_dir.rglob("*", recurse_symlinks=not links_as_links)
+		for path in paths:
 			try:
-				if path.is_symlink() and links_as_links:
+				if strict:
+					# Parent directories are entries themselves, so the last component covers the whole relative path.
+					name = path.name
+					if name.endswith("\\") or "\n" in name or "\r" in name:
+						raise ValueError("Path cannot be represented in a content list: line break or trailing backslash")
+					mode = path.lstat().st_mode
+					if stat.S_ISDIR(mode):
+						entry = handle_directory(path)
+					elif stat.S_ISREG(mode):
+						entry = handle_file(path)
+					elif stat.S_ISLNK(mode):
+						entry = handle_file(path, source=_resolve_boot_alias(base_dir, path))
+					else:
+						raise ValueError("Expected a regular file or directory")
+				elif path.is_symlink() and links_as_links:
 					entry = handle_symlink(path)
 				elif path.is_dir():
 					entry = handle_directory(path)
@@ -82,11 +209,13 @@ def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) 
 				additional = ""
 				if entry.target:
 					additional = f" '{entry.target.replace("'", "\\'")}'"
-				elif entry.md5sum:
-					additional = f" {entry.md5sum}"
+				elif digest := entry.md5sum or entry.blake3sum:
+					additional = f" {digest}"
 
 				lines.append(f"{entry.type.file_value} '{entry.filename.replace("'", "\\'")}' {entry.size}{additional}")
 			except Exception as err:
+				if strict:
+					raise RuntimeError(f"Failed to list '{path}': {err}") from err
 				logger.warning(err, exc_info=True)
 
 		lines.sort()
@@ -98,7 +227,9 @@ def create_package_content_file(base_dir: Path, *, links_as_links: bool = True) 
 	return package_content_file
 
 
-def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
+def parse_package_content_file(
+	file: Path, *, hash_algorithm: FileHashAlgorithm | str = FileHashAlgorithm.MD5
+) -> list[PackageContentFileEntry]:
 	"""
 	Parse a package content file into structured entries.
 
@@ -106,12 +237,24 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 	----------
 	file : Path
 		The package content file to parse.
+	hash_algorithm : FileHashAlgorithm or str, optional
+		Algorithm expected for file entries. MD5 mode preserves legacy parsing.
+		BLAKE3 mode accepts only what the BLAKE3 writer emits: directory and file
+		entries with unique relative paths without empty, `.` or `..` components,
+		unsigned decimal sizes and a lowercase 256-bit hexadecimal digest in each file entry.
 
 	Returns
 	-------
 	list[PackageContentFileEntry]
 		The parsed package content entries in file order.
+
+	Raises
+	------
+	ValueError
+		If an entry is malformed or, in BLAKE3 mode, outside the accepted format.
 	"""
+	hash_algorithm = FileHashAlgorithm(hash_algorithm)
+	strict = hash_algorithm == FileHashAlgorithm.BLAKE3
 
 	def split_quoted_value(value: str) -> tuple[str, str]:
 		"""Split a quoted package content value from the remaining line content."""
@@ -136,6 +279,7 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 		return value[1:quote_end].replace("\\'", "'"), remaining
 
 	entries = []
+	filenames: set[str] = set()
 	with file.open("r", encoding="utf-8") as file_handle:
 		for line in file_handle:
 			stripped_line = line.strip()
@@ -145,8 +289,13 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 			try:
 				entry_type_str, remaining = stripped_line.split(None, 1)
 			except ValueError:
+				if strict:
+					raise ValueError(f"Invalid entry in package content file '{file}': {stripped_line!r}") from None
 				logger.warning("Skipping invalid line in package content file '%s': %s", file, stripped_line)
 				continue
+
+			if strict and entry_type_str not in ("d", "f"):
+				raise ValueError(f"Entry type {entry_type_str!r} is not allowed in BLAKE3 package content file '{file}'")
 
 			try:
 				entry_type = PackageContentFileEntryType(entry_type_str)
@@ -159,13 +308,31 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 			if not size_value:
 				raise ValueError(f"Invalid entry in package content file '{file}': {stripped_line!r}")
 
+			if strict:
+				# Only canonical relative paths are safe for a consumer to join below its own root.
+				if any(part in ("", ".", "..") for part in filename.split("/")):
+					raise ValueError(f"Invalid path in package content file '{file}': {filename!r}")
+				if filename in filenames:
+					raise ValueError(f"Duplicate path in package content file '{file}': {filename!r}")
+				filenames.add(filename)
+				if not re.fullmatch(r"[0-9]+", size_value):
+					raise ValueError(f"Invalid size in package content file '{file}' for '{filename}': {size_value!r}")
+				if entry_type == PackageContentFileEntryType.DIRECTORY and additional:
+					raise ValueError(f"Invalid directory entry in package content file '{file}': {stripped_line!r}")
+
 			size = int(size_value)
 			additional = additional if separator else ""
 			target = None
 			md5 = None
+			blake3 = None
 
 			if entry_type == PackageContentFileEntryType.FILE:
-				md5 = additional
+				if strict:
+					if not re.fullmatch(r"[0-9a-f]{64}", additional):
+						raise ValueError(f"Invalid BLAKE3 digest in package content file '{file}' for '{filename}': {additional!r}")
+					blake3 = additional
+				else:
+					md5 = additional
 			elif entry_type == PackageContentFileEntryType.SYMLINK:
 				target, remaining = split_quoted_value(additional)
 				if remaining:
@@ -178,6 +345,7 @@ def parse_package_content_file(file: Path) -> list[PackageContentFileEntry]:
 					size=size,
 					target=target,
 					md5sum=md5,
+					blake3sum=blake3,
 				)
 			)
 

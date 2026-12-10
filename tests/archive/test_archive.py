@@ -4,7 +4,9 @@
 # License: AGPL-3.0-only
 
 import getpass
+import io
 import os
+import tarfile
 import time
 from unittest.mock import patch
 
@@ -577,3 +579,89 @@ def test_syncable(
 	print(mode, compression, expect_min_percent_same, percent_same)
 
 	assert percent_same >= expect_min_percent_same
+
+
+def _tar_member(
+	name: str, *, type: bytes = tarfile.REGTYPE, linkname: str = "", mode: int = 0o644, content: bytes = b""
+) -> tuple[tarfile.TarInfo, bytes]:
+	info = tarfile.TarInfo(name=name)
+	info.type = type
+	info.linkname = linkname
+	info.mode = mode
+	info.size = len(content) if type == tarfile.REGTYPE else 0
+	return info, content
+
+
+def _extract_tar(tmp_path: Path, members: list[tuple[tarfile.TarInfo, bytes]]) -> Path:
+	archive = tmp_path / "archive.tar"
+	with tarfile.open(archive, "w") as tar:
+		for info, content in members:
+			tar.addfile(info, io.BytesIO(content) if info.isreg() else None)
+	destination = tmp_path / "destination"
+	extract_archive_internal(archive, destination)
+	return destination
+
+
+@pytest.mark.linux
+def test_extract_archive_allows_symbolic_links_with_any_target(tmp_path: Path) -> None:
+	destination = _extract_tar(
+		tmp_path,
+		[
+			_tar_member("dir", type=tarfile.DIRTYPE, mode=0o755),
+			_tar_member("dir/file.txt", content=b"content"),
+			_tar_member("relative_link", type=tarfile.SYMTYPE, linkname="dir/file.txt"),
+			_tar_member("absolute_link", type=tarfile.SYMTYPE, linkname="/etc"),
+			_tar_member("outside_link", type=tarfile.SYMTYPE, linkname="../outside"),
+		],
+	)
+
+	assert (destination / "dir" / "file.txt").read_bytes() == b"content"
+	assert os.readlink(destination / "relative_link") == "dir/file.txt"
+	assert os.readlink(destination / "absolute_link") == "/etc"
+	assert os.readlink(destination / "outside_link") == "../outside"
+
+
+@pytest.mark.linux
+def test_extract_archive_removes_special_mode_bits_and_write_permission_of_group_and_others(tmp_path: Path) -> None:
+	destination = _extract_tar(tmp_path, [_tar_member("setuid", mode=0o4777), _tar_member("writable", mode=0o666)])
+
+	assert (destination / "setuid").stat().st_mode & 0o7777 == 0o755
+	assert (destination / "writable").stat().st_mode & 0o7777 == 0o644
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize(
+	"members",
+	[
+		[_tar_member("../evil.txt", content=b"evil")],
+		[_tar_member("dir/../../evil.txt", content=b"evil")],
+		[_tar_member("hardlink", type=tarfile.LNKTYPE, linkname="/etc/passwd")],
+		[_tar_member("hardlink", type=tarfile.LNKTYPE, linkname="../outside/file")],
+		[_tar_member("device", type=tarfile.CHRTYPE)],
+		[_tar_member("fifo", type=tarfile.FIFOTYPE)],
+	],
+	ids=["parent-path", "nested-parent-path", "absolute-hardlink", "outside-hardlink", "device", "fifo"],
+)
+def test_extract_archive_rejects_members_that_lead_out_of_the_destination(
+	tmp_path: Path, members: list[tuple[tarfile.TarInfo, bytes]]
+) -> None:
+	with pytest.raises(tarfile.FilterError):
+		_extract_tar(tmp_path, members)
+
+	assert not (tmp_path / "evil.txt").exists()
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("target", ["absolute", "relative"])
+def test_extract_archive_rejects_writing_through_a_symbolic_link(tmp_path: Path, target: str) -> None:
+	outside = tmp_path / "outside"
+	outside.mkdir()
+	linkname = str(outside) if target == "absolute" else "../outside"
+
+	with pytest.raises(tarfile.FilterError):
+		_extract_tar(
+			tmp_path,
+			[_tar_member("link", type=tarfile.SYMTYPE, linkname=linkname), _tar_member("link/evil.txt", content=b"evil")],
+		)
+
+	assert not (outside / "evil.txt").exists()

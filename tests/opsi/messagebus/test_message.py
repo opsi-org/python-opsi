@@ -7,10 +7,13 @@
 messagebus.message tests
 """
 
+from __future__ import annotations
+
 import pydantic_core
 import pytest
 from pydantic import ValidationError
 
+from opsi.opsi.messagebus import EVENT_TYPES
 from opsi.opsi.messagebus._message import (
 	ChannelSubscriptionEventMessage,
 	ChannelSubscriptionRequestMessage,
@@ -94,6 +97,23 @@ def test_message_to_from_messagepack() -> None:
 	assert isinstance(data, bytes)
 	msg2 = Message.from_messagepack(data)
 	assert msg1 == msg2
+
+
+@pytest.mark.parametrize("operation", ("created", "updated", "deleted"))
+def test_product_on_depot_event_is_registered_and_serializable(operation: str) -> None:
+	"""Lifecycle events are registered and retain their channel and payload on the wire."""
+	event = f"productOnDepot_{operation}"
+	message = EventMessage(
+		sender="service_worker:node:1",
+		channel=f"event:{event}",
+		event=event,
+		data={"productId": "example-netboot", "productType": "NetbootProduct", "depotId": "config.example.test"},
+	)
+
+	received = Message.from_messagepack(message.to_messagepack())
+
+	assert event in EVENT_TYPES
+	assert received == message
 
 
 @pytest.mark.parametrize(

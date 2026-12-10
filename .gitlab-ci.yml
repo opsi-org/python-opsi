@@ -1,4 +1,4 @@
-image: docker.uib.gmbh/opsi/dev/pybuilder:deb9
+image: docker.uib.gmbh/opsi/dev/opsi-builder:deb9
 
 stages:
   - test
@@ -7,7 +7,8 @@ stages:
 pytest-macos:
   stage: test
   tags:
-    - catalina-py311-x64
+    - macos
+    - x64
   except:
     variables:
       - $SKIP_TESTS
@@ -34,7 +35,8 @@ pytest-macos:
 pytest-windows:
   stage: test
   tags:
-    - win10-x64
+    - windows
+    - x64
   except:
     variables:
       - $SKIP_TESTS
@@ -58,7 +60,8 @@ pytest-windows:
 test:lint-and-test:
   stage: test
   tags:
-    - docker-x64
+    - docker
+    - x64
   except:
     variables:
       - $SKIP_TESTS
@@ -132,6 +135,9 @@ test:lint-and-test:
 
 publish-uib-pypi:
   stage: publish
+  tags:
+    - docker
+    - x64
   script:
     - export UV_PYTHON="3.14-x86_64"
     - export UV_PYTHON_PREFERENCE="only-managed"

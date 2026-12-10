@@ -304,7 +304,7 @@ def test_process_detach_sets_popen_flags(
 
 
 @pytest.mark.parametrize("interpreter", ["cmd", "powershell", None] if is_windows() else ["bash", None])
-def testget_process_io_encoding(interpreter: InterpreterType | None) -> None:
+def test_get_process_io_encoding(interpreter: InterpreterType | None) -> None:
 	get_process_io_encoding.cache_clear()
 	encoding = get_process_io_encoding(interpreter)
 	if is_windows():

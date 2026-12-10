@@ -12,6 +12,7 @@ import hmac
 import os
 from collections.abc import Callable
 from hashlib import md5
+from io import BufferedIOBase
 from pathlib import Path
 
 import bcrypt
@@ -37,28 +38,44 @@ class FileHashAlgorithm(MappedStrEnum):
 	MD5 = "md5"
 
 
-def hash_file(file_path: Path, algorithm: FileHashAlgorithm | str, *, progress_callback: Callable[[int, int], None] | None = None) -> str:
+def hash_fileobj(
+	fileobj: BufferedIOBase,
+	algorithm: FileHashAlgorithm | str,
+	*,
+	total_size: int | None = None,
+	progress_callback: Callable[[int, int], None] | None = None,
+) -> str:
 	"""
-	Compute the hash of a file using the specified algorithm.
-	Returns the hexadecimal digest of the file.
+	Compute the hash of an already-open binary stream (anything supporting `readinto`,
+	e.g. a real file handle or a `tarfile.extractfile()` member) using the specified
+	algorithm. Returns the hexadecimal digest. `total_size`, if known, is passed to
+	`progress_callback` as the second argument; omit both if progress reporting isn't needed.
 	"""
 	algorithm = FileHashAlgorithm(algorithm)
 
-	file_size = file_path.stat().st_size
 	buffer_size = 2**18
 	hasher = blake3() if algorithm == FileHashAlgorithm.BLAKE3 else md5()
 	buf = bytearray(buffer_size)
 	view = memoryview(buf)
 	position = 0
 	if progress_callback:
-		progress_callback(position, file_size)
+		progress_callback(position, total_size or 0)
+	while size := fileobj.readinto(buf):
+		hasher.update(view[:size])
+		position += size
+		if progress_callback:
+			progress_callback(position, total_size or 0)
+	return hasher.hexdigest()
+
+
+def hash_file(file_path: Path, algorithm: FileHashAlgorithm | str, *, progress_callback: Callable[[int, int], None] | None = None) -> str:
+	"""
+	Compute the hash of a file using the specified algorithm.
+	Returns the hexadecimal digest of the file.
+	"""
+	file_size = file_path.stat().st_size
 	with open(file_path, "rb") as file_handle:
-		while size := file_handle.readinto(buf):
-			hasher.update(view[:size])
-			position += size
-			if progress_callback:
-				progress_callback(position, file_size)
-		return hasher.hexdigest()
+		return hash_fileobj(file_handle, algorithm, total_size=file_size, progress_callback=progress_callback)
 
 
 def verify_file_hash(

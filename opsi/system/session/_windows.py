@@ -14,9 +14,43 @@ import win32ts
 
 from opsi.logging import get_logger
 
-from ._common import DisplaySession, WindowsDisplaySessionProtocol, WindowsDisplaySessionState
+from ._common import DisplaySession, WindowsDisplaySessionProtocol, WindowsDisplaySessionState, resolve_session_id
 
 logger = get_logger("opsi")
+
+
+def _resolve_session_id(session_id: str | int | None, username: str | None) -> int | None:
+	sessions = [] if session_id is not None else get_display_sessions(one_session_per_user=False, only_usable=False)
+	resolved = resolve_session_id(sessions, session_id, username)
+	return None if resolved is None else int(resolved)
+
+
+def logoff_session(session_id: str | int | None = None, *, username: str | None = None) -> None:
+	"""
+	Log off a session.
+
+	Without `session_id` and `username` the current console session is used.
+	"""
+	resolved = _resolve_session_id(session_id, username)
+	if resolved is None:
+		logger.info("No session to log off found")
+		return
+	logger.info("Logging off session %s", resolved)
+	win32ts.WTSLogoffSession(win32ts.WTS_CURRENT_SERVER_HANDLE, resolved, False)
+
+
+def lock_session(session_id: str | int | None = None, *, username: str | None = None) -> None:
+	"""
+	Lock a session (disconnect it to the lock screen).
+
+	Without `session_id` and `username` the current console session is used.
+	"""
+	resolved = _resolve_session_id(session_id, username)
+	if resolved is None:
+		logger.info("No session to lock found")
+		return
+	logger.info("Locking session %s", resolved)
+	win32ts.WTSDisconnectSession(win32ts.WTS_CURRENT_SERVER_HANDLE, resolved, False)
 
 
 def _one_session_per_user(sessions: list[DisplaySession]) -> list[DisplaySession]:

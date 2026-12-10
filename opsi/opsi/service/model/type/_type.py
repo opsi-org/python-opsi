@@ -52,6 +52,7 @@ _URL_REGEX = re.compile(r"^[a-z0-9]+:\/\/[/a-zA-Z0-9@:%._\+~#?&=\[\]]+")
 _OPSI_HOST_KEY_REGEX = re.compile(r"^[0-9a-f]{32}$")
 _PRODUCT_VERSION_REGEX = re.compile(r"^[a-zA-Z0-9.]{1,32}$")
 _PACKAGE_VERSION_REGEX = re.compile(r"^[a-zA-Z0-9.]{1,16}$")
+_CACHE_VERSION_REGEX = re.compile(r"^[a-zA-Z0-9.]{1,32}-[a-zA-Z0-9.]{1,16}$")
 _PRODUCT_ID_REGEX = re.compile(r"^[a-z0-9-_\.]{1,128}$")
 _PACKAGE_CUSTOM_NAME_REGEX = re.compile(r"^[a-zA-Z0-9]+$")
 _PRODUCT_PROPERTY_ID_REGEX = re.compile(r"^\S+$")
@@ -524,6 +525,40 @@ def to_action_result(value: Any) -> str | None:
 		return None
 	if value not in ("failed", "successful", "none"):
 		raise ValueError(f"Bad action result: '{value}'")
+	return value
+
+
+def to_cache_request(value: Any) -> str | None:
+	"""An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged."""
+	if value is None:
+		return None
+	value = to_string_lower(value)
+	if value and value not in ("none", "cache"):
+		raise ValueError(f"Bad cache request: '{value}'")
+	return value
+
+
+def to_cache_status(value: Any) -> str | None:
+	"""An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged."""
+	if value is None:
+		return None
+	value = to_string_lower(value)
+	if value and value not in ("none", "caching", "cached", "failed"):
+		raise ValueError(f"Bad cache status: '{value}'")
+	return value
+
+
+def to_cache_version(value: Any) -> str | None:
+	"""
+	Version of a cached product: product version and package version, separated by a hyphen.
+
+	An empty string is a valid value, it resets the attribute when an object is updated. None leaves it unchanged.
+	"""
+	if value is None:
+		return None
+	value = to_string(value)
+	if value and not _CACHE_VERSION_REGEX.search(value):
+		raise ValueError(f"Bad cache version: '{value}'")
 	return value
 
 

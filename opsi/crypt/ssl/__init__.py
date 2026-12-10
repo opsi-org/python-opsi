@@ -5,10 +5,13 @@
 
 from opsi.crypt.ssl._ssl import (
 	as_pem,
+	cert_fingerprint_sha256,
 	create_ca,
 	create_server_cert,
 	create_server_cert_signing_request,
 	create_x509_name,
+	format_signer_name,
+	format_signer_subject,
 	is_self_signed,
 	read_certs_from_file,
 	read_key_from_file,
@@ -19,10 +22,13 @@ from opsi.crypt.ssl._ssl import (
 
 __all__ = [
 	"as_pem",
+	"cert_fingerprint_sha256",
 	"create_ca",
 	"create_server_cert",
 	"create_server_cert_signing_request",
 	"create_x509_name",
+	"format_signer_name",
+	"format_signer_subject",
 	"is_self_signed",
 	"read_certs_from_file",
 	"read_key_from_file",

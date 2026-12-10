@@ -3,6 +3,8 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 CONNECTION_USER_CHANNEL = "@"
 CONNECTION_SESSION_CHANNEL = "$"
 EVENT_TYPES = (
@@ -22,6 +24,9 @@ EVENT_TYPES = (
 	"productOnClient_created",
 	"productOnClient_deleted",
 	"productOnClient_updated",
+	"productOnDepot_created",
+	"productOnDepot_deleted",
+	"productOnDepot_updated",
 	"test",
 	"user_connected",
 	"user_disconnected",

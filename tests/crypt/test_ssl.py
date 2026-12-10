@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509 import verification
 
+from opsi.crypt.signing import SigningAlgorithm, generate_signing_keypair
 from opsi.crypt.ssl import (
 	as_pem,
 	create_ca,
@@ -206,8 +207,9 @@ def test_load_key_from_file(tmp_path: Path) -> None:
 	key_file = tmp_path / "key.pem"
 	key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 	key_file.write_text(as_pem(key, passphrase="password"), encoding="utf-8", newline="")
-	with pytest.raises(RuntimeError, match=r".*Incorrect password, could not decrypt key.*"):
+	with pytest.raises(RuntimeError, match="Failed to load private key from") as err:
 		read_key_from_file(key_file, "wrongpassword")
+	assert isinstance(err.value.__cause__, ValueError)
 	with pytest.raises(TypeError, match=r".*Password was not given but private key is encrypted.*"):
 		read_key_from_file(key_file)
 	l_key = read_key_from_file(key_file, "password")
@@ -249,3 +251,31 @@ def test_read_certs_from_file_skips_invalid_pem_blocks(tmp_path: Path) -> None:
 	)
 
 	assert [as_pem(cert) for cert in read_certs_from_file(cert_file)] == [as_pem(ca_cert)]
+
+
+@pytest.mark.parametrize("algorithm", list(SigningAlgorithm))
+def test_create_ca_and_server_cert_with_signing_key(algorithm: SigningAlgorithm, tmp_path: Path) -> None:
+	ca_key = generate_signing_keypair(algorithm)
+	ca_cert, _ = create_ca(subject={"CN": "test ca"}, valid_days=1, key=ca_key)
+	key = generate_signing_keypair(algorithm)
+	cert, _ = create_server_cert(
+		subject={"CN": "test server"},
+		valid_days=1,
+		ip_addresses=set(),
+		hostnames=set(),
+		ca_key=ca_key,
+		ca_cert=ca_cert,
+		public_key=key.public_key(),
+	)
+
+	cert.verify_directly_issued_by(ca_cert)
+
+	assert (cert.signature_hash_algorithm is None) == (algorithm == SigningAlgorithm.ML_DSA_87)
+	if algorithm == SigningAlgorithm.ECDSA_SHA384:
+		assert cert.signature_hash_algorithm is not None
+		assert cert.signature_hash_algorithm.name == "sha384"
+	key_file = tmp_path / "key.pem"
+	key_file.write_text(as_pem(key, "passphrase"), encoding="utf-8")
+	assert read_key_from_file(key_file, "passphrase").public_key().public_bytes(
+		serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+	) == key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)

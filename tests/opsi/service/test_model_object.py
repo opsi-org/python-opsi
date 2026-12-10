@@ -68,6 +68,7 @@ from opsi.opsi.service.model.object import (
 	Product,
 	ProductDependency,
 	ProductGroup,
+	ProductIcon,
 	ProductOnClient,
 	ProductOnDepot,
 	ProductProperty,
@@ -223,6 +224,7 @@ def test_object_classes() -> None:
 		UnicodeProductProperty("product1", "1.0", "1", "unicode_prop_id", "desc", ["a2", "b2"], ["a2"], True, True),
 		BoolProductProperty("product1", "1.0", "1", "bool_prop_id", "desc", [True]),
 		ProductDependency("product1", "1.0", "1", "setup", "product2", "2.0", "2", "setup", None, "after"),
+		ProductIcon("product1", "1.0", "1", "default", "image/png", 256, 256, 3, "abc123", "YWJj"),
 		ProductOnDepot("product1", "LocalbootProduct", "1.0", "1", "depot.dom.tld", False),
 		ProductOnClient(
 			"product1",
@@ -238,6 +240,10 @@ def test_object_classes() -> None:
 			"1",
 			"2021-01-01",
 			2,
+			"cache",
+			"cached",
+			"1.0-1",
+			"info",
 		),
 		ProductPropertyState("product1", "prop1", "client.dom.tld", ["x"]),
 		Group("group1", "desc", "notes", "parentgroup"),
@@ -426,6 +432,49 @@ CONFIG_SERVER1 = vars(
 		maxBandwidth=10000,
 	)
 )
+
+
+def test_product_on_client_cache_attributes() -> None:
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld")
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
+
+	poc = ProductOnClient(
+		"product1", "LocalbootProduct", "client.dom.tld", cacheRequest="cache", cacheStatus="cached", cacheVersion="1.0-1", cacheInfo="info"
+	)
+	assert (poc.getCacheRequest(), poc.getCacheStatus(), poc.getCacheVersion(), poc.getCacheInfo()) == ("cache", "cached", "1.0-1", "info")
+	assert ProductOnClient.from_dict(poc.to_dict()).to_dict() == poc.to_dict()
+
+	# Data of a server that does not know the attributes
+	old_data = {"productId": "product1", "productType": "LocalbootProduct", "clientId": "client.dom.tld", "actionRequest": "setup"}
+	poc = ProductOnClient.from_dict(old_data)
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
+
+	# The ident does not change
+	assert poc.getIdentAttributes() == ("productId", "productType", "clientId")
+
+
+@pytest.mark.parametrize("kwargs", ({"cacheRequest": "cached"}, {"cacheStatus": "cache"}, {"cacheVersion": "1.0"}))
+def test_product_on_client_cache_attributes_reject_invalid_values(kwargs: dict[str, Any]) -> None:
+	with pytest.raises(ValueError):
+		ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", **kwargs)
+
+
+def test_product_on_client_cache_info_is_truncated() -> None:
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheInfo="x" * 300)
+	assert poc.cacheInfo == "x" * 255
+
+
+def test_product_on_client_cache_attributes_distinguish_empty_string_and_none() -> None:
+	# An empty string resets an attribute when an object is updated, None and a missing attribute leave it unchanged
+	poc = ProductOnClient("product1", "LocalbootProduct", "client.dom.tld", cacheRequest="", cacheStatus="", cacheVersion="", cacheInfo="")
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("", "", "", "")
+	poc = ProductOnClient.from_dict(poc.to_dict())
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == ("", "", "", "")
+
+	poc = ProductOnClient(
+		"product1", "LocalbootProduct", "client.dom.tld", cacheRequest=None, cacheStatus=None, cacheVersion=None, cacheInfo=None
+	)
+	assert (poc.cacheRequest, poc.cacheStatus, poc.cacheVersion, poc.cacheInfo) == (None, None, None, None)
 
 
 def test_object_hash() -> None:
@@ -1201,3 +1250,59 @@ def test_host_init() -> None:
 	assert host.hardwareAddress == "00:01:02:03:04:05"
 	assert host.ipAddress == ""
 	assert host.systemUUID is None
+
+
+def test_product_icon_data_is_base64() -> None:
+	icon = ProductIcon("product1", "1.0", "1", "Default", "image/PNG", data=b"\x89PNG\x00\xff")
+	assert icon.variant == "default"
+	assert icon.mediaType == "image/png"
+	assert icon.data == "iVBORwD/"
+	assert icon.getRawData() == b"\x89PNG\x00\xff"
+
+	assert ProductIcon("product1", "1.0", "1", "default", "image/png", data="iVBORwD/").getRawData() == b"\x89PNG\x00\xff"
+	assert ProductIcon("product1", "1.0", "1", "default", "image/png").getRawData() is None
+
+
+def test_product_icon_ident() -> None:
+	icon = ProductIcon("product1", "1.0", "1", "default", "image/png", 256, 256, 10, "abc", "YQ==")
+	assert icon.getIdent() == "product1;1.0;1;default;image/png"
+	assert icon.getIdent("dict") == {
+		"productId": "product1",
+		"productVersion": "1.0",
+		"packageVersion": "1",
+		"variant": "default",
+		"mediaType": "image/png",
+	}
+	assert ProductIcon.fromHash({"type": "ProductIcon", "ident": "product1;1.0;1;default;image/png"}) == icon.clone(identOnly=True)
+	assert icon.clone(identOnly=True).data is None
+
+
+def test_product_icon_serialize_deserialize() -> None:
+	icon = ProductIcon("product1", "1.0", "1", "default", "image/png", 256, 256, 10, "abc", "YQ==")
+	result = from_json(to_json(icon))
+	assert isinstance(result, ProductIcon)
+	assert result.to_hash() == icon.to_hash()
+
+
+@pytest.mark.parametrize(
+	"kwargs",
+	(
+		{"variant": "bad variant"},
+		{"variant": ""},
+		{"mediaType": "png"},
+		{"mediaType": "image/"},
+		{"width": -1},
+		{"height": "abc"},
+		{"size": -5},
+	),
+)
+def test_product_icon_invalid_values(kwargs: dict[str, Any]) -> None:
+	args: dict[str, Any] = {
+		"productId": "product1",
+		"productVersion": "1.0",
+		"packageVersion": "1",
+		"variant": "default",
+		"mediaType": "image/png",
+	}
+	with pytest.raises(ValueError):
+		ProductIcon(**(args | kwargs))

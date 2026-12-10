@@ -182,6 +182,16 @@ class INIFile:
 		"""
 		return self._updater.sections()
 
+	def list_options(self, section: str, /) -> list[str]:
+		"""
+		Get all option names of a section.
+		:param section: Section name
+		:return: List of option names, empty if the section does not exist
+		"""
+		if not self._updater.has_section(section):
+			return []
+		return self._updater[section].options()
+
 	def replace_option(self, old_option: str, old_value: str, new_option: str, new_value: str, /) -> None:
 		"""
 		Replace an option with a new option and value in all sections
@@ -278,6 +288,15 @@ def list_sections(ini_file: str | os.PathLike[str], /, *, encoding: str = ENCODI
 	This is a convenience function for INIFile.get_section_names."""
 	with open(ini_file, encoding=encoding) as config:
 		return config.list_sections()
+
+
+def list_options(ini_file: str | os.PathLike[str], section: str, /, *, encoding: str = ENCODING) -> list[str]:
+	"""
+	Get all option names of a section from an INI configuration file.
+
+	This is a convenience function for INIFile.list_options."""
+	with open(ini_file, encoding=encoding) as config:
+		return config.list_options(section)
 
 
 def replace_option(

@@ -30,8 +30,17 @@ from opsi.opsi.package._control_file_handling import (
 	dictify_product_dependencies,
 	dictify_product_properties,
 )
+from opsi.opsi.package._icon import (
+	PRODUCT_ICON_FILE_NAME,
+	ProductIconError,
+	create_product_icon,
+	find_unknown_icon_files,
+	get_png_info,
+	read_icon_file,
+)
 from opsi.opsi.package._legacy_control_file import LegacyControlFile
-from opsi.opsi.service.model.object import NetbootProduct, Product, ProductDependency, ProductProperty
+from opsi.opsi.package._signing import OPSI_SIGNATURE_FILENAME
+from opsi.opsi.service.model.object import NetbootProduct, Product, ProductDependency, ProductIcon, ProductProperty
 from opsi.system.file.temp import TempDir
 from opsi.util.version import compare_versions
 
@@ -90,6 +99,7 @@ class OpsiPackage:
 		self.product_properties: list[ProductProperty] = []
 		self.product_dependencies: list[ProductDependency] = []
 		self.package_dependencies: list[PackageDependency] = []
+		self.product_icons: list[ProductIcon] = []
 		self.changelog: str = ""
 		self.temp_dir: Path | None = temp_dir
 		if package_archive:
@@ -122,47 +132,124 @@ class OpsiPackage:
 		with TempDir(base_dir=self.temp_dir) as temp_dir:
 			logger.debug("Extracting archive %s", package_archive)
 			extract_archive(package_archive, temp_dir)
-			# Extract <OPSI|CLIENT_DATA|SERVER_DATA>.<custom> after <OPSI|CLIENT_DATA|SERVER_DATA>
-			# BOOT has no custom variants and is extracted to its own directory.
-			# If data is extracted into the same folder custom archive has precedence.
-			for archive in sorted(temp_dir.iterdir(), key=lambda a: len(a.name.split("."))):
-				folder_name = archive.name
-				if custom_separated:
-					while folder_name.endswith((".zstd", ".gz", ".bz2", ".cpio", ".tar")):
-						folder_name = folder_name.rsplit(".", 1)[0]
-				else:
-					# Same folder for CLIENT_DATA and CLIENT_DATA.<custom>
-					folder_name = archive.name.split(".", 1)[0]
-				extract_archive(
-					archive,
-					destination / folder_name,
-					progress_listener=progress_listener,
-				)
+			self.extract_package_archives(
+				temp_dir, destination, new_product_id=new_product_id, custom_separated=custom_separated, progress_listener=progress_listener
+			)
+
+	def extract_package_archives(
+		self,
+		directory: Path,
+		destination: Path,
+		*,
+		new_product_id: str | None = None,
+		custom_separated: bool = False,
+		progress_listener: ArchiveProgressListener | None = None,
+	) -> None:
+		"""
+		Extract the top-level archives of a package that are in `directory` to `destination`.
+
+		The directory holds the files of the outer package archive, like the result of `extract_archive` for a package.
+		The other parameters are the same as in `extract_package_archive`.
+		"""
+		# Extract <OPSI|CLIENT_DATA|SERVER_DATA>.<custom> after <OPSI|CLIENT_DATA|SERVER_DATA>
+		# BOOT has no custom variants and is extracted to its own directory.
+		# If data is extracted into the same folder custom archive has precedence.
+		for archive in sorted(directory.iterdir(), key=lambda a: len(a.name.split("."))):
+			if archive.name == OPSI_SIGNATURE_FILENAME:  # signature file, not an archive to extract
+				continue
+			folder_name = archive.name
+			if custom_separated:
+				while folder_name.endswith((".zstd", ".gz", ".bz2", ".cpio", ".tar")):
+					folder_name = folder_name.rsplit(".", 1)[0]
+			else:
+				# Same folder for CLIENT_DATA and CLIENT_DATA.<custom>
+				folder_name = archive.name.split(".", 1)[0]
+			extract_archive(
+				archive,
+				destination / folder_name,
+				progress_listener=progress_listener,
+			)
 
 		control_file = self.find_and_parse_control_file(destination)
 		if new_product_id:
 			self.product.setId(new_product_id)
+			for product_icon in self.product_icons:
+				product_icon.setProductId(new_product_id)
 			self.generate_control_file(control_file)
 
 	def from_package_archive(self, package_archive: Path) -> None:
 		with TempDir(base_dir=self.temp_dir) as temp_dir:
 			logger.debug("Extracting archive %s", package_archive)
 			extract_archive(package_archive, temp_dir, file_pattern="OPSI.*")
-			archives = list(temp_dir.glob("OPSI.*"))
-			if len(archives) == 0:
-				raise RuntimeError(f"No OPSI archive '{package_archive}'")
+			self.from_extracted_package(temp_dir)
 
+	def from_extracted_package(self, directory: Path) -> None:
+		"""
+		Read the metadata of the package from the archives OPSI in `directory`.
+
+		The directory holds the files of the outer package archive, like the result of `extract_archive` for a package.
+		"""
+		archives = list(directory.glob("OPSI.*"))
+		if len(archives) == 0:
+			raise RuntimeError(f"No OPSI archive in '{directory}'")
+
+		with TempDir(base_dir=self.temp_dir) as opsi_dir:
 			# Extract custom last
 			for archive in sorted(archives, key=lambda a: len(a.name.split("."))):
-				extract_archive(archive, temp_dir)  # file_pattern="control*" use all to also get changelog files
+				extract_archive(archive, opsi_dir)  # file_pattern="control*" use all to also get changelog files
 
-			self.find_and_parse_control_file(temp_dir)
+			self.find_and_parse_control_file(opsi_dir)
+			self.read_product_icons(opsi_dir)
 
 			if not self.changelog:
-				for candidate in temp_dir.iterdir():
+				for candidate in opsi_dir.iterdir():
 					if "changelog" in candidate.name.lower():
 						self.changelog = candidate.read_text(encoding="utf-8", errors="ignore")
 						break
+
+	def read_product_icons(self, opsi_dir: Path) -> None:
+		"""
+		Read the product icons from the extracted `OPSI` directory into `product_icons`.
+		Invalid or unsupported icons are ignored with a warning, they never prevent the package from being used.
+		"""
+		self.product_icons = []
+		for unknown_file in find_unknown_icon_files(opsi_dir):
+			logger.warning("Ignoring unsupported icon file '%s' of product '%s'", unknown_file.name, self.product.id)
+
+		icon_file = opsi_dir / PRODUCT_ICON_FILE_NAME
+		if not icon_file.is_file():
+			return
+		try:
+			self.product_icons.append(
+				create_product_icon(
+					product_id=self.product.id,
+					product_version=self.product.productVersion,
+					package_version=self.product.packageVersion,
+					data=read_icon_file(icon_file),
+				)
+			)
+		except ProductIconError as err:
+			logger.warning("Ignoring invalid icon of product '%s': %s", self.product.id, err)
+
+	def check_product_icons(self, opsi_dirs: list[Path]) -> None:
+		"""
+		Check the product icons in the given `OPSI` source directories.
+		Raises `ValueError` if an icon does not meet the requirements.
+		"""
+		for opsi_dir in opsi_dirs:
+			for unknown_file in find_unknown_icon_files(opsi_dir):
+				logger.warning("Icon file '%s' is not supported and will be ignored by opsi", unknown_file)
+
+			icon_file = opsi_dir / PRODUCT_ICON_FILE_NAME
+			if not icon_file.is_file():
+				continue
+
+			logger.info("Product icon file found: %s", icon_file)
+			try:
+				info = get_png_info(read_icon_file(icon_file))
+				logger.debug("Product icon info: %r", info)
+			except ProductIconError as err:
+				raise ValueError(f"Invalid product icon '{icon_file}': {err}") from err
 
 	def compare_version_with_control_file(self, control_file: Path, condition: Literal["==", "=", "<", "<=", ">", ">="]) -> bool:
 		opsi_package = OpsiPackage()
@@ -359,6 +446,7 @@ class OpsiPackage:
 		dirs = self.get_dirs(base_dir, custom_name, custom_only)
 		opsi_dir = dirs[PackageDirType.OPSI][0]
 		primary_control_file = self.find_and_parse_control_file(opsi_dir)
+		self.check_product_icons(dirs[PackageDirType.OPSI])
 
 		destination = (destination or Path()).absolute()
 		package_archive = destination / self.package_archive_name(custom_name)

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import io
 import json
 import os
 import platform
@@ -34,6 +36,7 @@ from warnings import catch_warnings, simplefilter
 import psutil
 import pytest
 from cryptography import x509
+from packaging import version
 
 from opsi import __version__
 from opsi.compression import compress, decompress
@@ -62,6 +65,8 @@ from opsi.opsi.messagebus import (
 	messagebus_timestamp,
 )
 from opsi.opsi.service.client._service_client import (
+	DOWNLOAD_CHUNK_SIZE,
+	MIN_VERSION_CACHE_ATTRIBUTES,
 	MIN_VERSION_GZIP,
 	MIN_VERSION_LZ4,
 	MIN_VERSION_MESSAGEBUS,
@@ -756,17 +761,12 @@ def test_client_certificate(tmp_path: Path, client_key_password: str) -> None:
 			verify=ServiceVerificationFlags.STRICT_CHECK,
 			ca_cert_file=ca_cert_file,
 		) as client:
-			if is_windows():
-				with pytest.raises(OpsiServiceConnectionError):
-					client.get("/")
-			else:
-				with pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err:
-					client.get("/")
-					# TODO: Why is this not always OpsiServiceClientCertificateError?
-					if isinstance(err.value, OpsiServiceClientCertificateError):
-						assert "certificate required" in str(err.value)
-					else:
-						assert "EOF occurred in violation of protocol" in str(err.value)
+			# TLS 1.3 verifies the client certificate after the handshake. Depending on timing and platform
+			# the client receives the alert of the server or only sees the closed connection.
+			with pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err:
+				client.get("/")
+			if isinstance(err.value, OpsiServiceClientCertificateError):
+				assert "certificate required" in str(err.value)
 
 		time.sleep(1)
 
@@ -781,11 +781,8 @@ def test_client_certificate(tmp_path: Path, client_key_password: str) -> None:
 			pytest.raises((OpsiServiceClientCertificateError, OpsiServiceConnectionError)) as err,
 		):
 			client.get("/")
-			# TODO: Why is this not always OpsiServiceClientCertificateError?
-			if isinstance(err.value, OpsiServiceClientCertificateError):
-				assert "unknown ca" in str(err.value)
-			else:
-				assert "EOF occurred in violation of protocol" in str(err.value)
+		if isinstance(err.value, OpsiServiceClientCertificateError):
+			assert "unknown ca" in str(err.value)
 
 	time.sleep(1)
 
@@ -1279,6 +1276,30 @@ def test_proxy(tmp_path: Path) -> None:
 		# 		client.connect()
 		# 		# with pytest.raises(OpsiServiceConnectionError, match=".*Name or service not known.*"):
 		# 		client.messagebus.connect()
+
+
+@pytest.mark.parametrize(
+	"server_version, expected",
+	(
+		(str(MIN_VERSION_CACHE_ATTRIBUTES), True),
+		("4.3.66.3", True),
+		("4.3.67.0", True),
+		("4.4.0.1", True),
+		("4.3.65.99", False),
+		("4.3.37.0", False),
+		("4.2.0.287", False),
+		("0", False),
+	),
+)
+def test_cache_attributes_available(server_version: str, expected: bool) -> None:
+	with ServiceClient("https://127.0.0.1:1", verify="accept_all") as client, mock.patch.object(client, "assert_connected"):
+		client.server_version = version.parse(server_version)
+		assert client.cache_attributes_available is expected
+
+
+def test_cache_attributes_available_requires_connection() -> None:
+	with ServiceClient("https://127.0.0.1:1", verify="accept_all", connect_timeout=1) as client, pytest.raises(OpsiServiceConnectionError):
+		_ = client.cache_attributes_available
 
 
 @pytest.mark.parametrize(
@@ -1968,9 +1989,71 @@ def test_download(
 			else:
 				assert (local_dir / "some_file").read_bytes() == data1
 				file_count = 1
-			assert len(values) == (1_000_000 // 8192 + 1) * file_count
-			assert values[0] == (8192, 1_000_000)
+			assert len(values) == (1_000_000 // DOWNLOAD_CHUNK_SIZE + 1) * file_count
+			assert values[0] == (DOWNLOAD_CHUNK_SIZE, 1_000_000)
 			assert values[-1] == (1_000_000, 1_000_000)
+
+
+def test_download_forwards_parameters_to_download_file(tmp_path: Path) -> None:
+	continue_event = Event()
+
+	def throttle(num_bytes: int) -> int:
+		return num_bytes
+
+	def progress_callback(position: int, total: int) -> None:
+		pass
+
+	listing = {
+		"/dir": [
+			DAVFileInfo(path="/dir", type=DAVFileType.DIR),
+			DAVFileInfo(path="/dir/nested", type=DAVFileType.DIR),
+			DAVFileInfo(path="/dir/a", type=DAVFileType.FILE, size=1),
+		],
+		"/dir/nested": [
+			DAVFileInfo(path="/dir/nested", type=DAVFileType.DIR),
+			DAVFileInfo(path="/dir/nested/b", type=DAVFileType.FILE, size=1),
+		],
+	}
+
+	def webdav_content(path: str, include_base_path: bool = False) -> list[DAVFileInfo]:
+		return listing[path] if path in listing else [DAVFileInfo(path=path, type=DAVFileType.FILE, size=1)]
+
+	with ServiceClient("https://localhost:4447") as client:
+		with (
+			mock.patch.object(client, "webdav_content", side_effect=webdav_content),
+			mock.patch.object(client, "download_file") as download_file,
+		):
+			client.download(
+				"/dir", tmp_path, progress_callback=progress_callback, chunk_size=1234, continue_event=continue_event, throttle=throttle
+			)
+
+	assert sorted(call.args for call in download_file.call_args_list) == [
+		("/dir/a", tmp_path / "dir" / "a"),
+		("/dir/nested/b", tmp_path / "dir" / "nested" / "b"),
+	]
+	for call in download_file.call_args_list:
+		assert call.kwargs == {
+			"chunk_size": 1234,
+			"progress_callback": progress_callback,
+			"continue_event": continue_event,
+			"throttle": throttle,
+		}
+
+
+def test_download_stores_file_unchanged(tmp_path: Path) -> None:
+	data = gzip.compress(b"compressed content" * 100)
+	local_dir = tmp_path / "local"
+	local_dir.mkdir()
+
+	# The server sends the content encoding header, but the file must not be decoded
+	with http_test_server(generate_cert=True, response_headers={"Content-Encoding": "gzip"}, response_body=data) as server:
+		with ServiceClient(f"https://127.0.0.1:{server.port}", verify="accept_all") as client:
+			with (
+				mock.patch.object(client, "webdav_content", return_value=[DAVFileInfo(path="/file.gz", type=DAVFileType.FILE)]),
+				mock.patch.object(client, "assert_connected"),
+			):
+				client.download("/file.gz", local_dir)
+	assert (local_dir / "file.gz").read_bytes() == data
 
 
 def test_download_preserves_existing_mode_by_default(tmp_path: Path) -> None:
@@ -1979,7 +2062,10 @@ def test_download_preserves_existing_mode_by_default(tmp_path: Path) -> None:
 	file.chmod(0o700)
 	original_mode = stat.S_IMODE(file.stat().st_mode)
 	response = mock.Mock()
-	response.iter_content.return_value = [b"new"]
+	response.status_code = 200
+	response.headers = {"content-length": "3"}
+	stream = io.BytesIO(b"new")
+	response.raw.read.side_effect = lambda size, decode_content=True: stream.read(size)
 	with ServiceClient("https://localhost:4447") as client:
 		with (
 			mock.patch.object(client, "webdav_content", return_value=[DAVFileInfo(path="/script.sh", type=DAVFileType.FILE)]),
@@ -1989,6 +2075,96 @@ def test_download_preserves_existing_mode_by_default(tmp_path: Path) -> None:
 			client.download("/script.sh", tmp_path)
 	assert file.read_bytes() == b"new"
 	assert stat.S_IMODE(file.stat().st_mode) == original_mode
+
+
+@pytest.mark.parametrize(
+	("start_byte", "end_byte"),
+	[(None, None), (0, None), (1000, None), (None, 4999), (1000, 4999), (200_000, 200_000)],
+)
+def test_download_file(tmp_path: Path, start_byte: int | None, end_byte: int | None) -> None:
+	remote_dir = tmp_path / "remote"
+	remote_dir.mkdir()
+	(remote_dir / "rpc").write_bytes(b"")
+	data = random.randbytes(200_001)
+	(remote_dir / "some file.bin").write_bytes(data)
+	destination = tmp_path / "local.bin"
+	destination.write_bytes(b"existing content")
+
+	progress: list[tuple[int, int]] = []
+	chunks: list[int] = []
+
+	def throttle(num_bytes: int) -> int:
+		chunks.append(num_bytes)
+		return 5000
+
+	expected = data[(start_byte or 0) : None if end_byte is None else end_byte + 1]
+	with http_test_server(generate_cert=True, serve_directory=remote_dir) as server:
+		with ServiceClient(f"https://127.0.0.1:{server.port}", verify="accept_all") as client:
+			client.download_file(
+				"/some file.bin",
+				destination,
+				start_byte=start_byte,
+				end_byte=end_byte,
+				chunk_size=10_000,
+				progress_callback=lambda position, total: progress.append((position, total)),
+				throttle=throttle,
+			)
+	assert destination.read_bytes() == expected
+	assert progress[-1] == (len(expected), len(expected))
+	assert sum(chunks) == len(expected)
+	# The first chunk uses chunk_size, the next ones the size returned by throttle
+	assert chunks[0] == min(10_000, len(expected))
+	assert all(chunk <= 5000 for chunk in chunks[1:])
+
+
+def test_download_file_waits_for_continue_event(tmp_path: Path) -> None:
+	remote_dir = tmp_path / "remote"
+	remote_dir.mkdir()
+	(remote_dir / "rpc").write_bytes(b"")
+	(remote_dir / "file.bin").write_bytes(b"data" * 100)
+	continue_event = Event()
+	destination = tmp_path / "local.bin"
+
+	with http_test_server(generate_cert=True, serve_directory=remote_dir) as server:
+		with ServiceClient(f"https://127.0.0.1:{server.port}", verify="accept_all") as client:
+			thread = Thread(target=client.download_file, args=("/file.bin", destination), kwargs={"continue_event": continue_event})
+			thread.start()
+			time.sleep(1)
+			assert thread.is_alive()
+			assert destination.read_bytes() == b""
+			continue_event.set()
+			thread.join(10)
+			assert not thread.is_alive()
+	assert destination.read_bytes() == b"data" * 100
+
+
+def test_download_file_errors(tmp_path: Path) -> None:
+	destination = tmp_path / "local.bin"
+
+	def response(status_code: int, content_length: int, data: bytes) -> mock.Mock:
+		stream = io.BytesIO(data)
+		resp = mock.Mock()
+		resp.status_code = status_code
+		resp.headers = {"content-length": str(content_length)}
+		resp.raw.read.side_effect = lambda size, decode_content=True: stream.read(size)
+		return resp
+
+	with ServiceClient("https://localhost:4447") as client:
+		with mock.patch.object(client, "assert_connected"):
+			# Range ignored by the server
+			with mock.patch.object(client, "_request", return_value=response(200, 10, b"0123456789")):
+				with pytest.raises(OpsiServiceError, match="range"):
+					client.download_file("/file", destination, start_byte=5)
+			# Incomplete
+			with mock.patch.object(client, "_request", return_value=response(200, 10, b"01234")):
+				with pytest.raises(OpsiServiceError, match="Incomplete"):
+					client.download_file("/file", destination)
+			# Only the beginning requested, server sends the whole file
+			with mock.patch.object(client, "_request", return_value=response(200, 10, b"0123456789")):
+				client.download_file("/file", destination, end_byte=3)
+			assert destination.read_bytes() == b"0123"
+			with pytest.raises(ValueError, match="end_byte"):
+				client.download_file("/file", destination, start_byte=5, end_byte=4)
 
 
 DAV_PROPFIND_RESPONSE = """<?xml version="1.0" encoding="utf-8"?>

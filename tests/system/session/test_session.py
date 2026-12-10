@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 	from collections.abc import Callable, Iterator
 	from typing import Any
 
+from opsi.exception import OperatingSystemUnsupportedError
 from opsi.system.info import is_linux, is_windows
 from opsi.system.session import (
 	DisplaySession,
@@ -31,7 +32,10 @@ from opsi.system.session import (
 	WindowsDisplaySessionState,
 	get_console_session,
 	get_display_sessions,
+	lock_session,
+	logoff_session,
 )
+from opsi.system.session._common import resolve_session_id
 
 
 @pytest.mark.windows
@@ -668,3 +672,48 @@ def test_linux_user_session_without_logind(
 	):
 		assert [s.is_user_session for s in get_display_sessions()] == [expected]
 		assert len(get_display_sessions(only_user_sessions=True)) == int(expected)
+
+
+def test_resolve_session_id() -> None:
+	sessions = [
+		DisplaySession(id="1", user="Admin", windows_state=WindowsDisplaySessionState.DISCONNECTED),
+		DisplaySession(id="2", user="admin", windows_state=WindowsDisplaySessionState.ACTIVE),
+		DisplaySession(id="3", user=None, is_current_console_session=True),
+	]
+	assert resolve_session_id(sessions, 5) == "5"
+	assert resolve_session_id(sessions, "0") == "0"
+	assert resolve_session_id(sessions, username="DOMAIN\\ADMIN") == "2"
+	assert resolve_session_id(sessions) == "3"
+	assert resolve_session_id(sessions[:2]) is None
+	with pytest.raises(ValueError, match="not found"):
+		resolve_session_id(sessions, username="nobody")
+
+
+@pytest.mark.posix
+def test_logoff_and_lock_session_unsupported() -> None:
+	with pytest.raises(OperatingSystemUnsupportedError):
+		logoff_session("1")
+	with pytest.raises(OperatingSystemUnsupportedError):
+		lock_session(username="user")
+
+
+@pytest.mark.windows
+def test_logoff_and_lock_session_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+	import opsi.system.session._windows as windows_session
+
+	wts_logoff = Mock()
+	wts_disconnect = Mock()
+	monkeypatch.setattr(windows_session.win32ts, "WTSLogoffSession", wts_logoff)
+	monkeypatch.setattr(windows_session.win32ts, "WTSDisconnectSession", wts_disconnect)
+	monkeypatch.setattr(
+		windows_session,
+		"get_display_sessions",
+		lambda **kwargs: [DisplaySession(id="4", user="admin"), DisplaySession(id="5", is_current_console_session=True)],
+	)
+
+	logoff_session(username="Admin")
+	wts_logoff.assert_called_once_with(windows_session.win32ts.WTS_CURRENT_SERVER_HANDLE, 4, False)
+	lock_session()
+	wts_disconnect.assert_called_once_with(windows_session.win32ts.WTS_CURRENT_SERVER_HANDLE, 5, False)
+	lock_session(7)
+	wts_disconnect.assert_called_with(windows_session.win32ts.WTS_CURRENT_SERVER_HANDLE, 7, False)
