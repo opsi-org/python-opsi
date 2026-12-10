@@ -207,8 +207,9 @@ def test_load_key_from_file(tmp_path: Path) -> None:
 	key_file = tmp_path / "key.pem"
 	key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 	key_file.write_text(as_pem(key, passphrase="password"), encoding="utf-8", newline="")
-	with pytest.raises(RuntimeError, match=r".*Incorrect password, could not decrypt key.*"):
+	with pytest.raises(RuntimeError, match="Failed to load private key from") as err:
 		read_key_from_file(key_file, "wrongpassword")
+	assert isinstance(err.value.__cause__, ValueError)
 	with pytest.raises(TypeError, match=r".*Password was not given but private key is encrypted.*"):
 		read_key_from_file(key_file)
 	l_key = read_key_from_file(key_file, "password")
