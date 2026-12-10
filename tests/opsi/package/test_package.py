@@ -3,6 +3,8 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
+from __future__ import annotations
+
 import base64
 import datetime
 import io
@@ -14,6 +16,7 @@ from os import symlink
 from pathlib import Path
 from shutil import copy
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -912,6 +915,249 @@ def test_parse_package_content_file_skips_unknown_entries_and_unescapes_values(t
 		PackageContentFileEntry(type=PackageContentFileEntryType.SYMLINK, filename="link'name", size=0, target="target'value", md5sum=None),
 	]
 	assert "Unknown entry type 'x'" in stream.getvalue()
+
+
+def test_parse_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
+	"""Only the selected algorithm is used when parsing the file digest."""
+	content_file = tmp_path / "package.files"
+	digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+	content_file.write_text(f"f 'empty' 0 {digest}\n", encoding="utf-8")
+
+	entries = parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert entries == [PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="empty", blake3sum=digest)]
+	content_file.write_text("f 'empty' 0 d41d8cd98f00b204e9800998ecf8427e\n", encoding="utf-8")
+	with pytest.raises(ValueError, match="Invalid BLAKE3 digest.*empty"):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
+@pytest.mark.parametrize(
+	("prefix", "digest"),
+	[
+		pytest.param("", "d41d8cd98f00b204e9800998ecf8427e", id="md5"),
+		pytest.param("f 'valid' 0 " + "a" * 64 + "\n", "d41d8cd98f00b204e9800998ecf8427e", id="mixed"),
+		pytest.param("", "a" * 63, id="short"),
+		pytest.param("", "a" * 65, id="long"),
+		pytest.param("", "a" * 63 + "g", id="non-hex"),
+		pytest.param("", "a" * 63 + "F", id="uppercase"),
+		pytest.param("", "", id="missing"),
+	],
+)
+def test_parse_package_content_file_blake3_rejects_invalid_digests(tmp_path: Path, prefix: str, digest: str) -> None:
+	"""An invalid digest rejects the whole manifest, even after a valid entry."""
+	content_file = tmp_path / "package.files"
+	content_file.write_text(f"{prefix}f 'invalid' 0 {digest}\n", encoding="utf-8")
+
+	with pytest.raises(ValueError, match="Invalid BLAKE3 digest.*invalid"):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
+@pytest.mark.parametrize(
+	("content", "reason"),
+	[
+		pytest.param("f '../outside' 3 {digest}", "Invalid path", id="parent"),
+		pytest.param("f 'dir/../../outside' 3 {digest}", "Invalid path", id="nested-parent"),
+		pytest.param("f '/absolute' 3 {digest}", "Invalid path", id="absolute"),
+		pytest.param("f './file' 3 {digest}", "Invalid path", id="dot"),
+		pytest.param("f 'dir//file' 3 {digest}", "Invalid path", id="empty-component"),
+		pytest.param("d 'dir/' 0", "Invalid path", id="trailing-separator"),
+		pytest.param("f '' 3 {digest}", "Invalid path", id="empty"),
+		pytest.param("l 'alias' 0 'image'", "Entry type 'l' is not allowed", id="symlink"),
+		pytest.param("x 'unknown' 3 {digest}", "Entry type 'x' is not allowed", id="unknown-type"),
+		pytest.param("file 'file' 3 {digest}", "Entry type 'file' is not allowed", id="long-type-name"),
+		pytest.param("f 'file' -3 {digest}", "Invalid size", id="negative-size"),
+		pytest.param("f 'file' +3 {digest}", "Invalid size", id="signed-size"),
+		pytest.param("f 'file' 1_0 {digest}", "Invalid size", id="underscore-size"),
+		pytest.param("f 'file' 3 {digest}\nf 'file' 3 {digest}", "Duplicate path", id="duplicate"),
+		pytest.param("d 'dir' 0 extra", "Invalid directory entry", id="directory-with-extra-content"),
+	],
+)
+def test_parse_package_content_file_blake3_rejects_entries_the_writer_never_emits(tmp_path: Path, content: str, reason: str) -> None:
+	"""A BLAKE3 list is rejected as a whole if an entry leaves the format of the BLAKE3 writer."""
+	content_file = tmp_path / "package.files"
+	content_file.write_text(content.format(digest="a" * 64) + "\n", encoding="utf-8")
+
+	with pytest.raises(ValueError, match=reason):
+		parse_package_content_file(content_file, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+
+def test_parse_package_content_file_md5_keeps_accepting_legacy_entries(tmp_path: Path) -> None:
+	"""The default reader still accepts entries that only the BLAKE3 reader rejects."""
+	content_file = tmp_path / "package.files"
+	md5 = "d41d8cd98f00b204e9800998ecf8427e"
+	content_file.write_text(f"f '../outside' 0 {md5}\nf '../outside' 0 {md5}\nl 'alias' 0 '/absolute'\n", encoding="utf-8")
+
+	entries = parse_package_content_file(content_file)
+
+	assert [(entry.type, entry.filename) for entry in entries] == [
+		(PackageContentFileEntryType.FILE, "../outside"),
+		(PackageContentFileEntryType.FILE, "../outside"),
+		(PackageContentFileEntryType.SYMLINK, "alias"),
+	]
+
+
+def test_create_package_content_file_uses_selected_hash_algorithm(tmp_path: Path) -> None:
+	"""An explicit BLAKE3 selection changes the digest on disk."""
+	(tmp_path / "empty").touch()
+
+	content_file = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert content_file.read_text(encoding="utf-8") == ("f 'empty' 0 af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n")
+
+
+@pytest.mark.parametrize("operation", ("listing", "hashing"))
+def test_create_package_content_file_blake3_fails_without_writing_partial_list(tmp_path: Path, operation: str) -> None:
+	"""An error while preparing a BLAKE3 list must abort generation."""
+	(tmp_path / "bootfile").touch()
+	target = "os.scandir" if operation == "listing" else "opsi.opsi.package._associated_files.hash_file"
+
+	with patch(target, side_effect=PermissionError(f"{operation} denied")), pytest.raises(RuntimeError, match=f"{operation} denied"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert not (tmp_path / f"{tmp_path.name}.files").exists()
+
+
+def test_package_content_file_blake3_round_trip_preserves_headerless_format(tmp_path: Path) -> None:
+	"""BLAKE3 lists retain the existing path, quoting, and ordering rules."""
+	boot_dir = tmp_path / "example-netboot"
+	boot_dir.mkdir()
+	(boot_dir / "z empty").touch()
+	(boot_dir / "assets").mkdir()
+	(boot_dir / "assets" / "a'file").write_bytes(b"abc")
+	manifest = boot_dir / "example-netboot.files"
+	manifest.write_bytes(b"old manifest")
+	abc_digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+	empty_digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+	result = create_package_content_file(boot_dir, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	entries = parse_package_content_file(result, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert result == manifest
+	assert result.read_bytes() == (f"d 'assets' 0\nf 'assets/a\\'file' 3 {abc_digest}\nf 'z empty' 0 {empty_digest}\n".encode())
+	assert entries == [
+		PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename="assets"),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/a'file", size=3, blake3sum=abc_digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="z empty", blake3sum=empty_digest),
+	]
+
+
+@pytest.mark.posix
+@pytest.mark.parametrize("links_as_links", (False, True))
+def test_create_package_content_file_blake3_lists_internal_aliases_as_files(tmp_path: Path, links_as_links: bool) -> None:
+	"""An alias and a chain of aliases use the resolved file's size and digest."""
+	assets = tmp_path / "assets"
+	assets.mkdir()
+	(assets / "image").write_bytes(b"abc")
+	(assets / "alias").symlink_to("image")
+	(tmp_path / "boot-alias").symlink_to("assets/../assets/alias")
+	digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+	manifest = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3, links_as_links=links_as_links)
+	entries = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert entries == [
+		PackageContentFileEntry(type=PackageContentFileEntryType.DIRECTORY, filename="assets"),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/alias", size=3, blake3sum=digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="assets/image", size=3, blake3sum=digest),
+		PackageContentFileEntry(type=PackageContentFileEntryType.FILE, filename="boot-alias", size=3, blake3sum=digest),
+	]
+
+
+@pytest.mark.posix
+@pytest.mark.parametrize(
+	("target", "reason"),
+	[
+		pytest.param(None, "absolute", id="absolute-even-inside-tree"),
+		pytest.param("../outside", "leaves the Boot product tree", id="external"),
+		pytest.param("../boot/image", "leaves the Boot product tree", id="leaves-and-reenters"),
+		pytest.param("missing", "Broken symlink target", id="broken"),
+		pytest.param("missing/../image", "Broken symlink target", id="missing-intermediate-component"),
+		pytest.param("image/", "Broken symlink target", id="file-with-trailing-separator"),
+		pytest.param("alias/child", "Cyclic symlink", id="cycle"),
+		pytest.param("assets", "target is a directory", id="directory"),
+	],
+)
+def test_create_package_content_file_blake3_rejects_unsafe_aliases(tmp_path: Path, target: str | None, reason: str) -> None:
+	"""An invalid alias identifies the offending path and prevents manifest generation."""
+	boot_dir = tmp_path / "boot"
+	boot_dir.mkdir()
+	(boot_dir / "assets").mkdir()
+	(boot_dir / "image").touch()
+	(tmp_path / "outside").touch()
+	alias = boot_dir / "alias"
+	alias.symlink_to(target if target is not None else boot_dir / "image")
+
+	with pytest.raises(RuntimeError, match=reason) as error:
+		create_package_content_file(boot_dir, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert f"Failed to list '{alias}'" in str(error.value)
+	assert not (boot_dir / "boot.files").exists()
+
+
+@pytest.mark.posix
+@pytest.mark.parametrize(("links", "accepted"), [(40, True), (41, False)])
+def test_create_package_content_file_blake3_limits_alias_expansion(tmp_path: Path, links: int, accepted: bool) -> None:
+	"""Resolving one alias may expand at most 40 links."""
+	(tmp_path / "image").write_bytes(b"abc")
+	for index in range(links):
+		(tmp_path / f"link{index}").symlink_to(f"link{index + 1}" if index + 1 < links else "image")
+
+	with nullcontext() if accepted else pytest.raises(RuntimeError, match="Too many levels of symbolic links"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert (tmp_path / f"{tmp_path.name}.files").exists() == accepted
+
+
+@pytest.mark.posix
+@pytest.mark.parametrize("name", ["back\\", "new\nline", "carriage\rreturn", "dir\\/file"])
+def test_create_package_content_file_blake3_rejects_unrepresentable_paths(tmp_path: Path, name: str) -> None:
+	"""A path the list syntax cannot represent aborts generation instead of producing an unreadable list."""
+	path = tmp_path / name
+	path.parent.mkdir(exist_ok=True)
+	path.touch()
+
+	with pytest.raises(RuntimeError, match="cannot be represented"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert not (tmp_path / f"{tmp_path.name}.files").exists()
+
+
+@pytest.mark.posix
+def test_create_package_content_file_blake3_hashes_alias_target_once(tmp_path: Path) -> None:
+	"""Aliases reuse the size and digest of their target within one run."""
+	(tmp_path / "image").write_bytes(b"abc")
+	(tmp_path / "alias1").symlink_to("image")
+	(tmp_path / "alias2").symlink_to("alias1")
+	digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+	with patch("opsi.opsi.package._associated_files.hash_file", wraps=hash_file) as hash_mock:
+		manifest = create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert hash_mock.call_count == 1
+	entries = parse_package_content_file(manifest, hash_algorithm=FileHashAlgorithm.BLAKE3)
+	assert [(entry.size, entry.blake3sum) for entry in entries] == [(3, digest)] * 3
+
+
+def test_create_package_content_file_md5_skips_file_on_hash_error(tmp_path: Path) -> None:
+	"""The default writer still warns and lists the remaining files after a hash error."""
+	(tmp_path / "good").touch()
+	bad = tmp_path / "bad"
+	bad.touch()
+
+	def hash_or_fail(path: Path, algorithm: FileHashAlgorithm) -> str:
+		"""Simulate a hash failure for one file only."""
+		if path == bad:
+			raise PermissionError("hash denied")
+		return hash_file(path, algorithm)
+
+	with (
+		patch("opsi.opsi.package._associated_files.hash_file", side_effect=hash_or_fail),
+		log_stream(LOG_WARNING, format="%(message)s") as stream,
+	):
+		result = create_package_content_file(tmp_path)
+
+	assert "hash denied" in stream.getvalue()
+	assert result.read_bytes() == b"f 'good' 0 d41d8cd98f00b204e9800998ecf8427e\n"
 
 
 @pytest.mark.parametrize(
