@@ -1051,6 +1051,20 @@ def test_create_package_content_file_blake3_rejects_unsafe_aliases(tmp_path: Pat
 
 
 @pytest.mark.posix
+@pytest.mark.parametrize(("links", "accepted"), [(40, True), (41, False)])
+def test_create_package_content_file_blake3_limits_alias_expansion(tmp_path: Path, links: int, accepted: bool) -> None:
+	"""Resolving one alias may expand at most 40 links."""
+	(tmp_path / "image").write_bytes(b"abc")
+	for index in range(links):
+		(tmp_path / f"link{index}").symlink_to(f"link{index + 1}" if index + 1 < links else "image")
+
+	with nullcontext() if accepted else pytest.raises(RuntimeError, match="Too many levels of symbolic links"):
+		create_package_content_file(tmp_path, hash_algorithm=FileHashAlgorithm.BLAKE3)
+
+	assert (tmp_path / f"{tmp_path.name}.files").exists() == accepted
+
+
+@pytest.mark.posix
 def test_create_package_content_file_blake3_hashes_alias_target_once(tmp_path: Path) -> None:
 	"""Aliases reuse the size and digest of their target within one run."""
 	(tmp_path / "image").write_bytes(b"abc")

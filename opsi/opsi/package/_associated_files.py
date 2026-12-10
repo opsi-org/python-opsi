@@ -21,6 +21,9 @@ from opsi.util.pattern import MappedStrEnum
 
 logger = get_logger("opsi")
 
+# Same limit as path resolution in the Linux kernel
+BOOT_ALIAS_MAX_LINK_EXPANSIONS = 40
+
 
 class PackageContentFileEntryType(MappedStrEnum):
 	DIRECTORY = "directory"
@@ -51,6 +54,7 @@ def _resolve_boot_alias(base_dir: Path, alias: Path) -> Path:
 	mode = stat.S_IFDIR
 	pending: list[str | Path] = list(reversed(alias.relative_to(base_dir).parts))
 	active_links: set[Path] = set()
+	expansions = 0
 	while pending:
 		part = pending.pop()
 		if isinstance(part, Path):
@@ -77,6 +81,10 @@ def _resolve_boot_alias(base_dir: Path, alias: Path) -> Path:
 
 		if candidate in active_links:
 			raise ValueError(f"Cyclic symlink through '{candidate}'")
+		# Nested directory links can otherwise multiply the work without forming a cycle.
+		expansions += 1
+		if expansions > BOOT_ALIAS_MAX_LINK_EXPANSIONS:
+			raise ValueError(f"Too many levels of symbolic links: more than {BOOT_ALIAS_MAX_LINK_EXPANSIONS} at '{candidate}'")
 		target = os.readlink(candidate)
 		if Path(target).anchor:
 			raise ValueError(f"Symlink '{candidate}' has an absolute or anchored target: {target!r}")
