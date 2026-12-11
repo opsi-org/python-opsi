@@ -61,7 +61,6 @@ dev = [
 	"ty>=0.0.18",
 	"types-toml>=0.10",
 	"types-aiofiles>=24.1",
-	"types-orjson>=3.6",
 	"types-psutil>=6.0",
 	"types-requests>=2.32",
 ]
