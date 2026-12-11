@@ -51,12 +51,14 @@ def test_retry_timeout():
 	start = monotonic()
 	attempts = 0
 	with pytest.raises(ValueError, match="Test error"):
-		for attempt in Retry(RetryConfig(on=ValueError, timeout=2, attempts=100, wait_initial=0.1, wait_max=0.1)):
+		for attempt in Retry(RetryConfig(on=ValueError, timeout=2, attempts=100, wait_initial=0.1, wait_max=0.1, wait_jitter=0)):
 			with attempt:
 				attempts += 1
 				raise ValueError("Test error")
 	time_passed = monotonic() - start
-	assert 2 <= time_passed < 3  # Should stop after approximately 2 seconds
+	# stamina gives up as soon as the next backoff would end after the timeout,
+	# so it stops up to one wait (0.1s) before 2 seconds.
+	assert 1.5 <= time_passed < 3
 
 
 def test_no_retry():
