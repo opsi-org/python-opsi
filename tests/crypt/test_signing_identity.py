@@ -28,6 +28,7 @@ from opsi.crypt.signing import (
 	load_cert_chain,
 	load_pending_key,
 	load_signing_identity,
+	resolve_signing_passphrase,
 	save_pending_key,
 	save_signing_identity,
 )
@@ -40,6 +41,7 @@ from opsi.crypt.signing._identity import (
 )
 from opsi.crypt.signing._signer import ExternalCommandSigner, KeySigner
 from opsi.crypt.signing._signing import check_signature_entry, create_signature_document
+from opsi.crypt.signing._trust import TrustStore
 from opsi.crypt.ssl import as_pem
 from opsi.logging import LOG_WARNING
 from opsi.testing.helper import log_stream
@@ -160,7 +162,7 @@ def test_load_signing_identity_uses_passphrase_sources_in_order(
 def test_load_signing_identity_raises_without_or_with_wrong_passphrase(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase="secret")
 
-	with pytest.raises(SigningError, match="a passphrase is required"):
+	with pytest.raises(SigningError, match="passphrase is required"):
 		load_signing_identity(directory)
 	with pytest.raises(SigningError, match="passphrase is wrong"):
 		load_signing_identity(directory, passphrase="wrong")
@@ -493,3 +495,88 @@ def test_load_cert_chain_raises_if_the_file_is_not_usable(tmp_path: Path, conten
 
 	with pytest.raises(SigningError):
 		load_cert_chain(cert_file)
+
+
+def test_resolve_signing_passphrase_keeps_spaces_and_removes_only_the_line_break(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+	passphrase_file = tmp_path / "passphrase"
+	passphrase_file.write_bytes(b" pass phrase \r\n")
+	monkeypatch.setenv(SIGNING_PASSPHRASE_FILE_ENV, str(passphrase_file))
+
+	assert resolve_signing_passphrase() == " pass phrase "
+
+
+def test_resolve_signing_passphrase_uses_the_sources_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+	assert resolve_signing_passphrase(lambda: "asked") == "asked"
+	monkeypatch.setenv(SIGNING_PASSPHRASE_ENV, "environment")
+	assert resolve_signing_passphrase(lambda: "asked") == "environment"
+	passphrase_file = tmp_path / "passphrase"
+	passphrase_file.write_text("file")
+	monkeypatch.setenv(SIGNING_PASSPHRASE_FILE_ENV, str(passphrase_file))
+	assert resolve_signing_passphrase(lambda: "asked") == "file"
+	assert resolve_signing_passphrase("given") == "given"
+
+
+def test_resolve_signing_passphrase_raises_without_a_source_or_with_an_unreadable_file(
+	tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	with pytest.raises(SigningError, match="passphrase is required"):
+		resolve_signing_passphrase()
+	monkeypatch.setenv(SIGNING_PASSPHRASE_FILE_ENV, str(tmp_path / "missing"))
+	with pytest.raises(SigningError, match="Could not read the passphrase file"):
+		resolve_signing_passphrase()
+
+
+def _pending_key_and_chain(
+	tmp_path: Path, signing_pki: SigningPki, *, with_intermediate: bool, other_pki: SigningPki | None = None
+) -> tuple[Path, list[x509.Certificate]]:
+	key = generate_signing_keypair(signing_pki.algorithm)
+	key_file = save_pending_key(key, key_file=tmp_path / "pending.pem")
+	if with_intermediate:
+		ca_cert, ca_key = signing_pki.issue_ca()
+		cert, _ = signing_pki.issue_signer(key=key, issuer=(ca_cert, ca_key))
+		return key_file, [cert, ca_cert]
+	cert, _ = (other_pki or signing_pki).issue_signer(key=key)
+	return key_file, [cert]
+
+
+@posix_only
+def test_install_signing_identity_accepts_a_chain_that_leads_to_a_trust_anchor(tmp_path: Path, signing_pki: SigningPki) -> None:
+	key_file, chain = _pending_key_and_chain(tmp_path, signing_pki, with_intermediate=True)
+
+	install_signing_identity(chain, directory=tmp_path / "signing", key_file=key_file, trust_store=signing_pki.trust_store)
+
+	assert not key_file.exists()
+	assert load_signing_identity(tmp_path / "signing").cert_chain == chain
+
+
+@posix_only
+@pytest.mark.parametrize("case", ["missing_intermediate", "unknown_root"])
+def test_install_signing_identity_refuses_an_untrusted_chain_in_enforce_mode(tmp_path: Path, signing_pki: SigningPki, case: str) -> None:
+	if case == "missing_intermediate":
+		key_file, chain = _pending_key_and_chain(tmp_path, signing_pki, with_intermediate=False)
+		chain = [signing_pki.issue_signer(key=load_pending_key(key_file=key_file)[0], issuer=signing_pki.issue_ca())[0]]
+	else:
+		key_file, chain = _pending_key_and_chain(
+			tmp_path, signing_pki, with_intermediate=False, other_pki=SigningPki.create(algorithm=signing_pki.algorithm)
+		)
+
+	with pytest.raises(SigningError, match="chain is not trusted"):
+		install_signing_identity(chain, directory=tmp_path / "signing", key_file=key_file, trust_store=signing_pki.trust_store)
+
+	assert key_file.exists()
+	assert not (tmp_path / "signing").exists()
+
+
+@posix_only
+@pytest.mark.parametrize(("mode", "installed", "warned"), [("warn", True, True), ("off", True, False)])
+def test_install_signing_identity_only_warns_or_skips_the_chain_check_in_other_modes(
+	tmp_path: Path, signing_pki: SigningPki, mode: str, installed: bool, warned: bool
+) -> None:
+	key_file, chain = _pending_key_and_chain(tmp_path, signing_pki, with_intermediate=False)
+	trust_store = TrustStore(mode=mode, trusted_roots=[SigningPki.create().root_cert])  # ty: ignore[invalid-argument-type]
+
+	with log_stream(LOG_WARNING, format="%(message)s") as stream:
+		install_signing_identity(chain, directory=tmp_path / "signing", key_file=key_file, trust_store=trust_store)
+
+	assert (tmp_path / "signing").exists() == installed
+	assert ("chain is not trusted" in stream.getvalue()) == warned

@@ -29,8 +29,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from opsi.crypt.signing._algorithm import SigningAlgorithm, SigningPrivateKey, get_key_algorithm
 from opsi.crypt.signing._signer import SIGNING_EXTERNAL_COMMAND_TIMEOUT, ExternalCommandSigner, KeySigner, Signer
-from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE, SignerValidity, check_signer_for_signing
-from opsi.crypt.signing._trust import SigningError
+from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE, SignerValidity, _check_certificate_chain, check_signer_for_signing
+from opsi.crypt.signing._trust import SigningError, TrustStore
 from opsi.crypt.ssl import as_pem
 from opsi.logging import get_logger
 from opsi.system.file.operation import write_private_file
@@ -134,8 +134,20 @@ def _external_signer(config: dict[str, Any], config_file: Path) -> ExternalComma
 	)
 
 
-def _resolve_passphrase(passphrase: str | Callable[[], str] | None) -> str:
-	"""The passphrase: the argument, the file in OPSI_SIGNING_PASSPHRASE_FILE, OPSI_SIGNING_PASSPHRASE or the callback, in this order."""
+def resolve_signing_passphrase(passphrase: str | Callable[[], str] | None = None) -> str:
+	"""
+	Return the passphrase of a signing key.
+
+	The sources are used in this order: `passphrase` if it is a string, the content of the file named in
+	`OPSI_SIGNING_PASSPHRASE_FILE` (without the line break at the end), `OPSI_SIGNING_PASSPHRASE`, and `passphrase`
+	if it is a function that asks for it. Use this for a new key as well, so that the passphrase is the same
+	one that `load_signing_identity` finds later.
+
+	Raises
+	------
+	SigningError
+		If the passphrase file cannot be read, or there is no source for the passphrase.
+	"""
 	if isinstance(passphrase, str):
 		return passphrase
 	passphrase_file = os.environ.get(SIGNING_PASSPHRASE_FILE_ENV)
@@ -149,9 +161,7 @@ def _resolve_passphrase(passphrase: str | Callable[[], str] | None) -> str:
 		return value
 	if callable(passphrase):
 		return passphrase()
-	raise SigningError(
-		f"The signing key is encrypted, a passphrase is required: pass it, set {SIGNING_PASSPHRASE_FILE_ENV} or {SIGNING_PASSPHRASE_ENV}"
-	)
+	raise SigningError(f"A passphrase is required: pass it, set {SIGNING_PASSPHRASE_FILE_ENV} or {SIGNING_PASSPHRASE_ENV}")
 
 
 def _load_private_key(
@@ -169,7 +179,7 @@ def _load_private_key(
 		)
 	password = None
 	if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in data:
-		password = _resolve_passphrase(passphrase)
+		password = resolve_signing_passphrase(passphrase)
 	else:
 		logger.warning("The signing key '%s' is not encrypted", key_file)
 	try:
@@ -402,6 +412,7 @@ def install_signing_identity(
 	directory: Path | str | None = None,
 	key_file: Path | str | None = None,
 	required_eku: x509.ObjectIdentifier = EKU_OPSI_PACKAGE,
+	trust_store: TrustStore | None = None,
 ) -> SignerValidity:
 	"""
 	Save the pending key and the issued certificate chain as the signing identity, and delete the pending key.
@@ -409,6 +420,10 @@ def install_signing_identity(
 	The certificate has to belong to the pending key. The signer certificate has to be valid now and to be usable
 	for `required_eku` (see `check_signer_for_signing`). A root certificate is refused as signer certificate.
 	The key keeps its passphrase. An existing signing identity is replaced.
+
+	If `trust_store` is given, the chain has to lead to one of its trust anchors, which means that it has to
+	contain all intermediate certificates. The mode of the trust store decides what a chain that does not do so
+	causes: "enforce" refuses it, "warn" logs a warning and "off" skips the check.
 
 	Parameters
 	----------
@@ -422,6 +437,8 @@ def install_signing_identity(
 		The pending key. The default is `get_pending_key_file()`.
 	required_eku : ObjectIdentifier, default: EKU_OPSI_PACKAGE
 		The purpose that the signer certificate has to be authorized for.
+	trust_store : TrustStore, optional
+		The trust anchors to check the chain against.
 
 	Returns
 	-------
@@ -438,6 +455,14 @@ def install_signing_identity(
 	if signer_cert.issuer == signer_cert.subject:
 		raise SigningError("The certificate is a root certificate, not a signer certificate")
 	validity = check_signer_for_signing(cert_chain, required_eku)
+	if (
+		trust_store is not None
+		and trust_store.mode != "off"
+		and (reason := _check_certificate_chain(cert_chain, trust_store, required_eku))
+	):
+		if trust_store.mode == "enforce":
+			raise SigningError(f"The certificate chain is not trusted: {reason}")
+		logger.warning("The certificate chain is not trusted: %s", reason)
 	key_file = Path(key_file) if key_file else get_pending_key_file()
 	key, key_passphrase = load_pending_key(passphrase, key_file=key_file)
 	if signer_cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo) != key.public_key().public_bytes(

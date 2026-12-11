@@ -12,10 +12,11 @@ from opsi.crypt.signing._identity import (
 	load_cert_chain,
 	load_pending_key,
 	load_signing_identity,
+	resolve_signing_passphrase,
 	save_pending_key,
 	save_signing_identity,
 )
-from opsi.crypt.signing._request import create_signing_request
+from opsi.crypt.signing._request import create_signing_request, request_signing_certificate
 from opsi.crypt.signing._signing import EKU_OPSI_PACKAGE, SignerCertificateInfo, SignerValidity, describe_signer_certificate
 from opsi.crypt.signing._trust import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, SigningError, load_trust_store
 
@@ -39,6 +40,8 @@ __all__ = [
 	"load_pending_key",
 	"load_signing_identity",
 	"load_trust_store",
+	"request_signing_certificate",
+	"resolve_signing_passphrase",
 	"save_pending_key",
 	"save_signing_identity",
 ]
