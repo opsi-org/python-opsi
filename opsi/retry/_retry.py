@@ -127,7 +127,7 @@ def Retry(retry_config: RetryConfig) -> _RetryContextIterator:
 	)
 
 
-def _file_io_backoff_hook(exception: Exception) -> bool:
+def _file_io_backoff_hook(exception: BaseException) -> bool:
 	"""
 	Return whether a file I/O exception should be retried.
 	"""
@@ -138,7 +138,7 @@ def _file_io_backoff_hook(exception: Exception) -> bool:
 	return False
 
 
-def _run_process_backoff_hook(exception: Exception) -> bool:
+def _run_process_backoff_hook(exception: BaseException) -> bool:
 	"""
 	Return whether a process execution exception should be retried.
 	"""

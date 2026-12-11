@@ -51,19 +51,19 @@ def _load_windows_module(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, l
 		pass
 
 	fake_win32net = ModuleType("win32net")
-	fake_win32net.NetUseAdd = lambda *args: net_use_add_calls.append(args)  # ty: ignore[unresolved-attribute]
-	fake_win32net.NetUseDel = lambda *args: net_use_del_calls.append(args)  # ty: ignore[unresolved-attribute]
-	fake_win32net.NetUseGet = lambda *_args: (_ for _ in ()).throw(FakeWin32NetError())  # ty: ignore[unresolved-attribute]
-	fake_win32net.error = FakeWin32NetError  # ty: ignore[unresolved-attribute]
+	fake_win32net.NetUseAdd = lambda *args: net_use_add_calls.append(args)  # ty: ignore[missing-attribute]
+	fake_win32net.NetUseDel = lambda *args: net_use_del_calls.append(args)  # ty: ignore[missing-attribute]
+	fake_win32net.NetUseGet = lambda *_args: (_ for _ in ()).throw(FakeWin32NetError())  # ty: ignore[missing-attribute]
+	fake_win32net.error = FakeWin32NetError  # ty: ignore[missing-attribute]
 
 	fake_win32netcon = ModuleType("win32netcon")
-	fake_win32netcon.USE_FORCE = 1  # ty: ignore[unresolved-attribute]
-	fake_win32netcon.RESOURCETYPE_DISK = 1  # ty: ignore[unresolved-attribute]
-	fake_win32netcon.CONNECT_UPDATE_PROFILE = 1  # ty: ignore[unresolved-attribute]
+	fake_win32netcon.USE_FORCE = 1  # ty: ignore[missing-attribute]
+	fake_win32netcon.RESOURCETYPE_DISK = 1  # ty: ignore[missing-attribute]
+	fake_win32netcon.CONNECT_UPDATE_PROFILE = 1  # ty: ignore[missing-attribute]
 
 	fake_win32wnet = ModuleType("win32wnet")
-	fake_win32wnet.WNetAddConnection2 = lambda *_args: None  # ty: ignore[unresolved-attribute]
-	fake_win32wnet.WNetCancelConnection2 = lambda *_args: None  # ty: ignore[unresolved-attribute]
+	fake_win32wnet.WNetAddConnection2 = lambda *_args: None  # ty: ignore[missing-attribute]
+	fake_win32wnet.WNetCancelConnection2 = lambda *_args: None  # ty: ignore[missing-attribute]
 
 	monkeypatch.setattr(ctypes, "WinDLL", lambda _name: FakeNetapi32(), raising=False)
 	monkeypatch.setitem(sys.modules, "win32net", fake_win32net)

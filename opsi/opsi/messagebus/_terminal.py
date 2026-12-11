@@ -64,7 +64,7 @@ if is_windows():
 			sp_env.update(env or {})
 
 			backend: int | None = None
-			windows_build = sys.getwindowsversion().build  # ty: ignore[unresolved-attribute]
+			windows_build = sys.getwindowsversion().build  # ty: ignore[missing-attribute]
 			if windows_build < 22000:
 				# ConPTY is known to crash conhost.exe with STATUS_STACK_BUFFER_OVERRUN (0xc0000409) in ucrtbase.dll on Windows 10 builds.
 				# Use the winpty backend on builds older than Windows 11 (22000).

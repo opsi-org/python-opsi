@@ -188,7 +188,7 @@ def _load_private_key(
 		raise SigningError(f"Could not load the signing key '{key_file}': the passphrase is wrong or the key is invalid") from err
 	if get_key_algorithm(key) is None:
 		raise SigningError(f"The signing key '{key_file}' is not of an allowed method: {', '.join(SigningAlgorithm)}")
-	return key, password  # ty: ignore[invalid-return-type]
+	return key, password  # ty: ignore[invalid-explicit-return]
 
 
 def load_cert_chain(cert_file: Path | str) -> list[Certificate]:

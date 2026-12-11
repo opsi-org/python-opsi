@@ -167,14 +167,14 @@ def test_secret_formatter_attr() -> None:
 
 
 def test_logrecord_patch_is_idempotent() -> None:
-	original_init = logging.LogRecord.__init_orig__  # ty: ignore[unresolved-attribute]
+	original_init = logging.LogRecord.__init_orig__  # ty: ignore[missing-attribute]
 
 	importlib.reload(opsi_logging_module)
 	importlib.reload(opsi_logging_module)
 
-	assert logging.LogRecord.__init_orig__ is original_init  # ty: ignore[unresolved-attribute]
+	assert logging.LogRecord.__init_orig__ is original_init  # ty: ignore[missing-attribute]
 	log_record = logging.LogRecord(name="", level=logging.ERROR, pathname="", lineno=1, msg="t", args=None, exc_info=None)
-	assert log_record.opsilevel == logging.level_to_opsi_level.get(logging.ERROR, logging.ERROR)  # ty: ignore[unresolved-attribute]
+	assert log_record.opsilevel == logging.level_to_opsi_level.get(logging.ERROR, logging.ERROR)  # ty: ignore[missing-attribute]
 
 
 def test_secret_filter() -> None:
@@ -361,7 +361,7 @@ def test_context_threads() -> None:
 			pass
 		for _thread in threading.enumerate():
 			if hasattr(_thread, "stop"):
-				_thread.stop()  # ty: ignore[call-non-callable]
+				_thread.stop()  # ty: ignore[not-callable]
 				_thread.join()
 
 		stream.seek(0)
@@ -546,7 +546,7 @@ def test_multi_call_logging_config(tmp_path: Path) -> None:
 	logger.info("LINE2")
 	logging_config(stderr_level=logging.INFO, log_file=log_file, file_level=logging.ERROR, file_format="%(message)s")
 	logger.info("LINE3")
-	logging_config(stderr_level=logging.NONE, file_level=logging.INFO)  # ty: ignore[unresolved-attribute]
+	logging_config(stderr_level=logging.NONE, file_level=logging.INFO)  # ty: ignore[missing-attribute]
 	logger.info("LINE4")
 	assert log_file.read_text(encoding="utf-8") == "LINE1\nLINE2\nLINE4\n"
 

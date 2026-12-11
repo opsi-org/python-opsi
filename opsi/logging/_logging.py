@@ -149,30 +149,30 @@ class OPSILogger(logging.Logger):
 		try:
 			while frame:
 				if frame.f_code.co_name == "_log":
-					caller = frame.f_back.f_back  # ty: ignore[unresolved-attribute]
-					code = caller.f_code  # ty: ignore[unresolved-attribute]
-					return code.co_filename, caller.f_lineno, code.co_name, None  # ty: ignore[unresolved-attribute]
+					caller = frame.f_back.f_back  # ty: ignore[missing-union-attribute]
+					code = caller.f_code  # ty: ignore[missing-union-attribute]
+					return code.co_filename, caller.f_lineno, code.co_name, None  # ty: ignore[missing-union-attribute]
 				frame = frame.f_back
 		except AttributeError:
 			pass
 		raise ValueError("Failed to find caller")
 
 
-logging.Logger.secret = OPSILogger.secret  # ty: ignore[unresolved-attribute]
-logging.Logger.confidential = OPSILogger.confidential  # ty: ignore[unresolved-attribute]
-logging.Logger.trace = OPSILogger.trace  # ty: ignore[unresolved-attribute]
-logging.Logger.debug2 = OPSILogger.debug2  # ty: ignore[unresolved-attribute]
-logging.Logger.notice = OPSILogger.notice  # ty: ignore[unresolved-attribute]
-logging.Logger.essential = OPSILogger.essential  # ty: ignore[unresolved-attribute]
-logging.Logger.comment = OPSILogger.comment  # ty: ignore[unresolved-attribute]
-logging.Logger.devel = OPSILogger.devel  # ty: ignore[unresolved-attribute]
+logging.Logger.secret = OPSILogger.secret  # ty: ignore[missing-attribute]
+logging.Logger.confidential = OPSILogger.confidential  # ty: ignore[missing-attribute]
+logging.Logger.trace = OPSILogger.trace  # ty: ignore[missing-attribute]
+logging.Logger.debug2 = OPSILogger.debug2  # ty: ignore[missing-attribute]
+logging.Logger.notice = OPSILogger.notice  # ty: ignore[missing-attribute]
+logging.Logger.essential = OPSILogger.essential  # ty: ignore[missing-attribute]
+logging.Logger.comment = OPSILogger.comment  # ty: ignore[missing-attribute]
+logging.Logger.devel = OPSILogger.devel  # ty: ignore[missing-attribute]
 logging.Logger.findCaller = OPSILogger.findCaller  # ty: ignore[invalid-assignment]
 
 
 logging.setLoggerClass(OPSILogger)
 if not hasattr(logging, "_orig_getLogger"):
-	logging._orig_getLogger = logging.getLogger  # ty: ignore[unresolved-attribute]
-orig_getLogger = logging._orig_getLogger  # ty: ignore[unresolved-attribute]
+	logging._orig_getLogger = logging.getLogger  # ty: ignore[missing-attribute]
+orig_getLogger = logging._orig_getLogger  # ty: ignore[missing-attribute]
 logger = orig_getLogger()
 
 
@@ -206,14 +206,14 @@ def logrecord_init(
 	:param sinfo: Call stack information.
 	:param **kwargs: Additional keyword-arguments.
 	"""
-	self.__init_orig__(name, level, pathname, lineno, msg, args, exc_info, func=func, sinfo=sinfo, **kwargs)  # ty: ignore[unresolved-attribute]
-	self.opsilevel = logging.level_to_opsi_level.get(level, level)  # ty: ignore[unresolved-attribute]
+	self.__init_orig__(name, level, pathname, lineno, msg, args, exc_info, func=func, sinfo=sinfo, **kwargs)  # ty: ignore[missing-attribute]
+	self.opsilevel = logging.level_to_opsi_level.get(level, level)  # ty: ignore[missing-attribute]
 	self.context = {}
 	self.contextstring = ""
 
 
 if not hasattr(logging.LogRecord, "__init_orig__"):
-	logging.LogRecord.__init_orig__ = logging.LogRecord.__init__  # ty: ignore[unresolved-attribute]
+	logging.LogRecord.__init_orig__ = logging.LogRecord.__init__  # ty: ignore[missing-attribute]
 	logging.LogRecord.__init__ = logrecord_init  # ty: ignore[invalid-assignment]
 
 
@@ -355,10 +355,10 @@ class ContextFilter(logging.Filter):
 		"""
 		if not getattr(record, "context", None):
 			record.context = _context.get()
-			record.context["logger"] = record.name  # ty: ignore[unresolved-attribute]
+			record.context["logger"] = record.name  # ty: ignore[missing-attribute]
 
 		for filter_key, filter_values in self.filter_dict.items():
-			record_value = record.context.get(filter_key)  # ty: ignore[unresolved-attribute]
+			record_value = record.context.get(filter_key)  # ty: ignore[missing-attribute]
 			# Filter out record if key not present or value not in filter values
 			if record_value in (None, "") or record_value not in filter_values:
 				return False
@@ -797,7 +797,7 @@ def logging_config(
 				if logger_re.match(logger_name):
 					if level < 10:
 						level = OPSI_LEVEL_TO_LEVEL[level]
-					logger_.setLevel(level)  # ty: ignore[unresolved-attribute]
+					logger_.setLevel(level)  # ty: ignore[missing-union-attribute]
 
 	if (
 		stderr_format

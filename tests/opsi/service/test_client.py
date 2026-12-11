@@ -1079,7 +1079,7 @@ def get_local_ipv4_address() -> str | None:
 
 
 class HTTPProxyRequestHandler(StreamRequestHandler):
-	server: HTTPProxy  # ty: ignore[invalid-mutable-override]
+	server: HTTPProxy  # ty: ignore[incompatible-mutable-override]
 
 	def handle(self) -> None:
 		request_line = self.rfile.readline(65536).decode("ascii", "replace").strip()
