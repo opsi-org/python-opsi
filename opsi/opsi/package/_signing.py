@@ -254,7 +254,9 @@ def add_signature_to_package(
 	Add a further signature to an already signed package without rebuilding the manifest.
 
 	This allows several signers, for example a new key next to an old one during key rotation.
-	The package is valid if at least one signature verifies. The checks are the same as in `sign_package_archive`.
+	An existing signature from the same signer (subject, issuer) and method is replaced rather
+	than duplicated. The package is valid if at least one signature verifies. The checks are the
+	same as in `sign_package_archive`.
 
 	Raises
 	------

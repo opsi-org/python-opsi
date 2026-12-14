@@ -1638,6 +1638,21 @@ def test_add_signature_to_package_adds_second_signer(tmp_path: Path, signing_pki
 
 
 @pytest.mark.linux
+def test_add_signature_to_package_replaces_signature_of_the_same_signer(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	cert, key = signing_pki.issue_signer()  # same identity, as if rotating to a new certificate
+
+	add_signature_to_package(archive, key, [cert])
+
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert len(signature_doc["signatures"]) == 1
+	result = verify_package_archive(archive, signing_pki.trust_store)
+	assert result.valid
+	assert [signer.identity for signer in result.signers] == ["CN=test signer"]
+
+
+@pytest.mark.linux
 def test_add_signature_to_package_raises_if_package_is_not_signed(tmp_path: Path, signing_pki: SigningPki) -> None:
 	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
 	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)

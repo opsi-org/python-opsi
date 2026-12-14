@@ -160,6 +160,15 @@ def create_signature_document(
 	return {"data": data, "signatures": [_signature_entry(data, key_or_signer, cert_chain)]}
 
 
+def _entry_signer_key(entry: dict[str, Any]) -> tuple[str, str, str]:
+	"""(subject, issuer, method) identity used to decide whether one signature entry replaces another."""
+	issuer = ""
+	certificates = entry.get("certificates") or []
+	if certificates:
+		issuer = format_signer_name(x509.load_pem_x509_certificate(certificates[0].encode("ascii")).issuer)
+	return (entry.get("signer", ""), issuer, entry.get("signature_algorithm", ""))
+
+
 def add_signature_to_document(
 	signature_document: dict[str, Any], key_or_signer: SigningPrivateKey | Signer, cert_chain: list[Certificate]
 ) -> None:
@@ -167,6 +176,8 @@ def add_signature_to_document(
 	Add a signature of the existing `data` to `signature_document` in place.
 
 	This allows several signers, for example a new key next to an old one during key rotation.
+	An existing entry from the same signer (subject, issuer) and method is replaced instead of
+	duplicated, so re-signing with the same identity does not accumulate stale entries.
 
 	Raises
 	------
@@ -175,7 +186,10 @@ def add_signature_to_document(
 	SigningError
 		If the signer fails.
 	"""
-	signature_document["signatures"].append(_signature_entry(signature_document["data"], key_or_signer, cert_chain))
+	new_entry = _signature_entry(signature_document["data"], key_or_signer, cert_chain)
+	new_key = _entry_signer_key(new_entry)
+	signature_document["signatures"] = [entry for entry in signature_document["signatures"] if _entry_signer_key(entry) != new_key]
+	signature_document["signatures"].append(new_entry)
 
 
 @dataclass(slots=True, kw_only=True)
