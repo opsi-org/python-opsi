@@ -364,6 +364,39 @@ def test_verify_signature_document_is_valid_if_one_of_several_signatures_verifie
 	assert [signer.valid for signer in result.signers] == [False, True]
 
 
+def test_add_signature_to_document_replaces_entry_from_the_same_signer_and_method(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+	first_value = doc["signatures"][0]["value"]
+
+	add_signature_to_document(doc, key, [cert])
+
+	assert len(doc["signatures"]) == 1
+	assert doc["signatures"][0]["value"] != first_value
+
+
+def test_add_signature_to_document_keeps_entries_of_different_signers(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	other_cert, other_key = signing_pki.issue_signer("other signer")
+	doc = create_signature_document(_data(), key, [cert])
+
+	add_signature_to_document(doc, other_key, [other_cert])
+
+	assert len(doc["signatures"]) == 2
+	assert {entry["signer"] for entry in doc["signatures"]} == {"CN=test signer", "CN=other signer"}
+
+
+def test_add_signature_to_document_keeps_entries_of_the_same_subject_from_two_issuers(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	other_root = SigningPki.create("other root")
+	other_cert, other_key = other_root.issue_signer()  # same default CN "test signer", but issued by a different root
+	doc = create_signature_document(_data(), key, [cert])
+
+	add_signature_to_document(doc, other_key, [other_cert])
+
+	assert len(doc["signatures"]) == 2
+
+
 @pytest.mark.parametrize(
 	"key", [rsa.generate_private_key(public_exponent=65537, key_size=2048), ec.generate_private_key(ec.SECP256R1())], ids=["RSA", "P-256"]
 )
@@ -504,8 +537,9 @@ def test_verify_signature_document_skips_entries_of_unknown_type_or_algorithm(
 	signing_pki: SigningPki, change: dict[str, str], message: str
 ) -> None:
 	cert, key = signing_pki.issue_signer()
+	other_cert, other_key = signing_pki.issue_signer("other signer")
 	doc = create_signature_document(_data(), key, [cert])
-	add_signature_to_document(doc, key, [cert])
+	add_signature_to_document(doc, other_key, [other_cert])
 	doc["signatures"][0].update(change)
 
 	with log_stream(LOG_WARNING, format="%(message)s") as stream:
