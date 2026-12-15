@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from cryptography import x509
+
 from opsi.crypt.hash import FileHashAlgorithm, hash_fileobj
 from opsi.crypt.signing._signing import (
 	EKU_OPSI_PACKAGE,
@@ -41,10 +43,13 @@ from opsi.crypt.signing._signing import (
 	verify_signature_document,
 )
 from opsi.crypt.signing._trust import SigningError, SigningVerifyMode, TrustStore
+from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.logging import get_logger
 from opsi.system.file.temp import TempDir
 
 if TYPE_CHECKING:
+	from collections.abc import Callable
+
 	from cryptography.x509 import Certificate
 
 	from opsi.crypt.signing._algorithm import SigningPrivateKey
@@ -294,25 +299,82 @@ def read_package_signature_file(package_archive: Path) -> dict | None:
 		return parse_signature_document(fileobj.read(OPSI_SIGNATURE_MAX_FILE_SIZE + 1))
 
 
-def _replace_signature_file(package_archive: Path, signature_doc: dict) -> None:
-	signature_bytes = json.dumps(signature_doc, indent=2).encode("utf-8")
-	if len(signature_bytes) > OPSI_SIGNATURE_MAX_FILE_SIZE:
-		raise RuntimeError(
-			f"{OPSI_SIGNATURE_FILENAME} is {len(signature_bytes)} bytes, exceeding the {OPSI_SIGNATURE_MAX_FILE_SIZE} byte limit"
-		)
+def _replace_signature_file(package_archive: Path, signature_doc: dict | None) -> None:
+	"""Write `signature_doc` as the package's OPSI_SIGNATURE.json, or remove it entirely if `None`."""
+	signature_bytes = None
+	if signature_doc is not None:
+		signature_bytes = json.dumps(signature_doc, indent=2).encode("utf-8")
+		if len(signature_bytes) > OPSI_SIGNATURE_MAX_FILE_SIZE:
+			raise RuntimeError(
+				f"{OPSI_SIGNATURE_FILENAME} is {len(signature_bytes)} bytes, exceeding the {OPSI_SIGNATURE_MAX_FILE_SIZE} byte limit"
+			)
 	tmp_archive = package_archive.with_suffix(package_archive.suffix + ".signing-tmp")
 	with tarfile.open(package_archive, "r:") as src, tarfile.open(tmp_archive, "w:") as dst:
-		sig_info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
-		sig_info.size = len(signature_bytes)
-		sig_info.mtime = int(time.time())
-		dst.addfile(sig_info, fileobj=io.BytesIO(signature_bytes))
-		# Required order: signature file, OPSI archive, then the rest in its original order.
+		if signature_bytes is not None:
+			sig_info = tarfile.TarInfo(name=OPSI_SIGNATURE_FILENAME)
+			sig_info.size = len(signature_bytes)
+			sig_info.mtime = int(time.time())
+			dst.addfile(sig_info, fileobj=io.BytesIO(signature_bytes))
+		# Required order: signature file (if any), OPSI archive, then the rest in its original order.
 		members = [member for member in src.getmembers() if member.name != OPSI_SIGNATURE_FILENAME]
 		members.sort(key=lambda member: not member.name.startswith(OPSI_ARCHIVE_PREFIX))
 		for member in members:
 			fileobj = src.extractfile(member) if member.isfile() else None
 			dst.addfile(member, fileobj=fileobj)
 	tmp_archive.replace(package_archive)
+
+
+@dataclass(slots=True, kw_only=True)
+class RemovedSignatureEntry:
+	"""Identity of a signature entry removed by `remove_signature_entries`."""
+
+	signer: str
+	fingerprint: str
+	expired: bool
+
+
+def remove_signature_entries(
+	package_archive: Path, predicate: Callable[[Certificate, dict[str, Any]], bool], *, dry_run: bool = False
+) -> list[RemovedSignatureEntry]:
+	"""
+	Remove the signature entries for which `predicate(leaf_certificate, entry)` returns `True`.
+
+	If every entry is removed, OPSI_SIGNATURE.json is removed entirely, leaving the package
+	unsigned (PKG-SIGF-12: an unsigned file is not a security boundary). With `dry_run=True`
+	the package is left unchanged; only the entries that would be removed are returned.
+
+	Raises
+	------
+	SigningError
+		If the package is not signed.
+	"""
+	signature_doc = read_package_signature_file(package_archive)
+	if signature_doc is None:
+		raise SigningError("Package is not signed")
+
+	kept = []
+	removed = []
+	for entry in signature_doc["signatures"]:
+		cert = x509.load_pem_x509_certificate(entry["certificates"][0].encode("ascii"))
+		if predicate(cert, entry):
+			removed.append(
+				RemovedSignatureEntry(
+					signer=entry.get("signer", ""),
+					fingerprint=cert_fingerprint_sha256(cert),
+					expired=cert.not_valid_after_utc < datetime.datetime.now(datetime.UTC),
+				)
+			)
+		else:
+			kept.append(entry)
+
+	if not removed or dry_run:
+		return removed
+	if kept:
+		signature_doc["signatures"] = kept
+		_replace_signature_file(package_archive, signature_doc)
+	else:
+		_replace_signature_file(package_archive, None)
+	return removed
 
 
 def _check_fields(obj: Any, fields: tuple[str, ...], what: str) -> str:
