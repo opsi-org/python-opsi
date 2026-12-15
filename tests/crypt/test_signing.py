@@ -55,6 +55,18 @@ def test_verify_signature_document_accepts_trusted_signature(signing_pki: Signin
 	assert [signer.valid for signer in result.signers] == [True]
 
 
+def test_verify_signature_document_reports_fingerprint_and_method_for_every_signer(signing_pki: SigningPki) -> None:
+	cert, key = signing_pki.issue_signer()
+	doc = create_signature_document(_data(), key, [cert])
+	signing_pki.trust_store.revoked_fingerprints.add(cert_fingerprint_sha256(cert))
+
+	result = _verify(doc, signing_pki.trust_store)
+
+	assert len(result.signers) == 1
+	assert result.signers[0].fingerprint == cert_fingerprint_sha256(cert)
+	assert result.signers[0].method == signing_pki.algorithm
+
+
 def test_verify_signature_document_rejects_tampered_data(signing_pki: SigningPki) -> None:
 	cert, key = signing_pki.issue_signer()
 	doc = create_signature_document(_data(), key, [cert])
