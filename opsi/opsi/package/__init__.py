@@ -40,7 +40,14 @@ from opsi.opsi.package._repo_meta import (
 	RepoMetaProductDependency,
 	RepoMetaRepository,
 )
-from opsi.opsi.package._signing import add_signature_to_package, read_package_signature_file, sign_package_archive, verify_package_archive
+from opsi.opsi.package._signing import (
+	RemovedSignatureEntry,
+	add_signature_to_package,
+	read_package_signature_file,
+	remove_signature_entries,
+	sign_package_archive,
+	verify_package_archive,
+)
 
 __all__ = [
 	"PRODUCT_ICON_DEFAULT_VARIANT",
@@ -57,6 +64,7 @@ __all__ = [
 	"PackageVerificationError",
 	"PngInfo",
 	"ProductIconError",
+	"RemovedSignatureEntry",
 	"RepoMetaMetadataFileType",
 	"RepoMetaPackage",
 	"RepoMetaPackageCollection",
@@ -75,6 +83,7 @@ __all__ = [
 	"package_data_from_archive",
 	"parse_package_content_file",
 	"read_package_signature_file",
+	"remove_signature_entries",
 	"sign_package_archive",
 	"verify_package_archive",
 ]

@@ -19,6 +19,7 @@ from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from hypothesis import given, settings
@@ -28,8 +29,9 @@ from opsi.archive import ArchiveProgress, ArchiveProgressListener
 from opsi.crypt.hash import FileHashAlgorithm, hash_file
 from opsi.crypt.signing import generate_signing_keypair
 from opsi.crypt.signing._algorithm import verify_data
-from opsi.crypt.signing._signing import create_signature_document
+from opsi.crypt.signing._signing import add_signature_to_document, create_signature_document
 from opsi.crypt.signing._trust import SigningError, TrustStore
+from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.logging import LOG_WARNING
 from opsi.opsi.package import (
 	OpsiPackage,
@@ -44,11 +46,17 @@ from opsi.opsi.package import (
 	package_data_from_archive,
 	parse_package_content_file,
 	read_package_signature_file,
+	remove_signature_entries,
 	sign_package_archive,
 	verify_package_archive,
 )
 from opsi.opsi.package._associated_files import PackageContentFileEntry, PackageContentFileEntryType
-from opsi.opsi.package._signing import OPSI_SIGNATURE_FILENAME, PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME, build_package_signature_data
+from opsi.opsi.package._signing import (
+	OPSI_SIGNATURE_FILENAME,
+	PACKAGE_ARCHIVE_HASH_ALGORITHM_NAME,
+	_replace_signature_file,
+	build_package_signature_data,
+)
 from opsi.opsi.service.model.object import NetbootProduct
 from opsi.serialization import json_encode
 from opsi.system.file.temp import TempDir
@@ -1660,6 +1668,91 @@ def test_add_signature_to_package_raises_if_package_is_not_signed(tmp_path: Path
 
 	with pytest.raises(SigningError, match="not signed yet"):
 		add_signature_to_package(archive, key, [cert])
+
+
+def _sign_with_expired_cert(archive: Path, signing_pki: SigningPki, common_name: str = "expired signer") -> None:
+	"""Adds a signature entry from an already-expired certificate, bypassing the currency check that `add_signature_to_package` enforces."""
+	now = datetime.datetime.now(datetime.UTC)
+	cert, key = signing_pki.issue_signer(common_name, validity=(now - datetime.timedelta(days=2), now - datetime.timedelta(days=1)))
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	add_signature_to_document(signature_doc, key, [cert])
+	_replace_signature_file(archive, signature_doc)
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_removes_matching_entries_and_keeps_the_rest(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	cert, key = signing_pki.issue_signer("second signer")
+	add_signature_to_package(archive, key, [cert])
+
+	removed = remove_signature_entries(archive, lambda _cert, entry: entry["signer"] == "CN=second signer")
+
+	assert [entry.signer for entry in removed] == ["CN=second signer"]
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert [entry["signer"] for entry in signature_doc["signatures"]] == ["CN=test signer"]
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_removes_the_signature_file_when_no_entry_remains(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+
+	removed = remove_signature_entries(archive, lambda _cert, _entry: True)
+
+	assert len(removed) == 1
+	assert read_package_signature_file(archive) is None
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_identifies_expired_entries(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	_sign_with_expired_cert(archive, signing_pki)
+	now = datetime.datetime.now(datetime.UTC)
+
+	removed = remove_signature_entries(archive, lambda cert, _entry: cert.not_valid_after_utc < now)
+
+	assert [entry.signer for entry in removed] == ["CN=expired signer"]
+	assert removed[0].expired is True
+	assert len(removed[0].fingerprint) == 64
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert [entry["signer"] for entry in signature_doc["signatures"]] == ["CN=test signer"]
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_can_select_by_fingerprint(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	fingerprint = cert_fingerprint_sha256(x509.load_pem_x509_certificate(signature_doc["signatures"][0]["certificates"][0].encode("ascii")))
+
+	removed = remove_signature_entries(archive, lambda cert, _entry: cert_fingerprint_sha256(cert) == fingerprint)
+
+	assert len(removed) == 1
+	assert removed[0].fingerprint == fingerprint
+	assert read_package_signature_file(archive) is None
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_dry_run_does_not_change_the_package(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = _signed_archive(tmp_path, signing_pki)
+
+	removed = remove_signature_entries(archive, lambda _cert, _entry: True, dry_run=True)
+
+	assert len(removed) == 1
+	signature_doc = read_package_signature_file(archive)
+	assert signature_doc is not None
+	assert len(signature_doc["signatures"]) == 1
+
+
+@pytest.mark.linux
+def test_remove_signature_entries_raises_if_package_is_not_signed(tmp_path: Path, signing_pki: SigningPki) -> None:
+	archive = tmp_path / "tar_zstd_packaged_42.0-1337.opsi"
+	copy(TEST_DATA / "tar_zstd_packaged_42.0-1337.opsi", archive)
+
+	with pytest.raises(SigningError, match="not signed"):
+		remove_signature_entries(archive, lambda _cert, _entry: True)
 
 
 def _read_members(archive: Path) -> list[tuple[tarfile.TarInfo, bytes]]:
