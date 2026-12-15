@@ -87,7 +87,7 @@ class Architecture(MappedStrEnum):
 	ALL = "all"
 
 	_NAME = enum.nonmember("architecture")
-	_ALIASES = enum.nonmember({"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"})
+	_ALIASES = enum.nonmember({"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "i386": "x86", "i686": "x86", "win32": "x86"})
 
 	@property
 	def inf_value(self) -> str:

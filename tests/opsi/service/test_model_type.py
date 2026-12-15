@@ -784,6 +784,10 @@ def test_architecture() -> None:
 	assert Architecture("x64") == Architecture.X64
 	assert Architecture("x86_64") == Architecture.X64
 	assert Architecture("x86") == Architecture.X86
+	assert Architecture("i386") == Architecture.X86
+	assert Architecture("I686") == Architecture.X86
+	assert Architecture("win32") == Architecture.X86
+	assert Architecture("aarch64") == Architecture.ARM64
 	assert Architecture("arm64").inf_value == "arm64"
 	assert Architecture("amd64").inf_value == "amd64"
 	assert Architecture("x64").inf_value == "amd64"
