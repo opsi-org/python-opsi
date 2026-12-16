@@ -9,7 +9,6 @@ Tests for opsi.crypt.signing
 
 import base64
 import datetime
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +40,6 @@ from opsi.testing.helper import log_stream
 from tests.conftest import SigningPki
 
 DATA_TYPE = "test-type"
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 
 
 def _data() -> dict[str, Any]:
@@ -522,7 +520,7 @@ def test_revoke_fingerprint_preserves_the_rest_of_an_existing_file(tmp_path: Pat
 	assert '"ef' + "ef" * 31 + '"' in content
 
 
-@posix_only
+@pytest.mark.posix
 def test_revoke_fingerprint_keeps_the_permissions_of_an_existing_file(tmp_path: Path) -> None:
 	local = tmp_path / "trust.toml"
 	local.write_text('mode = "warn"\n')
