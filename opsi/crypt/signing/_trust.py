@@ -12,6 +12,7 @@ The trust store is shared by all signed objects (packages, repository metadata).
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -181,6 +182,14 @@ def revoke_fingerprint(local: Path, fingerprint: str) -> bool:
 	try:
 		local.parent.mkdir(parents=True, exist_ok=True)
 		tmp_file.write_text(tomlkit.dumps(doc), encoding="utf-8")
+		if local.exists():
+			# Keep the permissions and the owner of the existing file
+			shutil.copymode(local, tmp_file)
+			stat = local.stat()
+			try:
+				os.chown(tmp_file, stat.st_uid, stat.st_gid)
+			except PermissionError:
+				pass
 		os.replace(tmp_file, local)
 	except OSError as err:
 		tmp_file.unlink(missing_ok=True)

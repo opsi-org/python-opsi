@@ -520,6 +520,17 @@ def test_revoke_fingerprint_preserves_the_rest_of_an_existing_file(tmp_path: Pat
 	assert '"ef' + "ef" * 31 + '"' in content
 
 
+def test_revoke_fingerprint_keeps_the_permissions_of_an_existing_file(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	local.write_text('mode = "warn"\n')
+	local.chmod(0o640)
+
+	revoke_fingerprint(local, "ef" * 32)
+
+	assert local.stat().st_mode & 0o777 == 0o640
+	assert not local.with_name("trust.toml.tmp").exists()
+
+
 def test_revoke_fingerprint_rejects_an_invalid_fingerprint(tmp_path: Path) -> None:
 	with pytest.raises(SigningError, match="not a valid SHA-256 fingerprint"):
 		revoke_fingerprint(tmp_path / "trust.toml", "not-a-fingerprint")
