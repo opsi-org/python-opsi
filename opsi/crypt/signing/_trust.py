@@ -185,11 +185,12 @@ def revoke_fingerprint(local: Path, fingerprint: str) -> bool:
 		if local.exists():
 			# Keep the permissions and the owner of the existing file
 			shutil.copymode(local, tmp_file)
-			stat = local.stat()
-			try:
-				os.chown(tmp_file, stat.st_uid, stat.st_gid)
-			except PermissionError:
-				pass
+			if hasattr(os, "chown"):
+				stat = local.stat()
+				try:
+					os.chown(tmp_file, stat.st_uid, stat.st_gid)
+				except PermissionError:
+					pass
 		os.replace(tmp_file, local)
 	except OSError as err:
 		tmp_file.unlink(missing_ok=True)
