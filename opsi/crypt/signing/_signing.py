@@ -58,6 +58,7 @@ SIGNING_EXPIRY_WARNING_DAYS = 30
 # of opsi and .1 below it holds the extended key usages for signing, see signing-trust.md of opsi-spec.
 _OID_ARC_OPSI = "1.3.6.1.4.1.23807.1"
 EKU_OPSI_PACKAGE = x509.ObjectIdentifier(f"{_OID_ARC_OPSI}.1.1")
+EKU_OPSI_REPOSITORY_METADATA = x509.ObjectIdentifier(f"{_OID_ARC_OPSI}.1.2")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -366,6 +367,37 @@ def _check_ca_certificate(cert: Certificate, cas_below: int, required_eku: x509.
 		return "is not allowed to sign certificates"
 	eku = _get_extension(cert, x509.ExtendedKeyUsage)
 	if eku is not None and required_eku not in eku:
+		return "is not authorized for this type of signature"
+	return ""
+
+
+def check_ca_for_issuing(cert: Certificate, required_eku: x509.ObjectIdentifier) -> str:
+	"""
+	Check that `cert` may be used to issue a signer certificate directly (see `signing-issuance.md` of opsi-spec).
+
+	The certificate has to be valid now, have `CA:TRUE` with a path length of exactly 0 (so it cannot
+	issue another CA below it), and be allowed to sign certificates (`keyCertSign`) for `codeSigning`
+	and `required_eku`.
+
+	Returns
+	-------
+	str : The reason why `cert` cannot be used. Empty if it can.
+	"""
+	now = datetime.datetime.now(datetime.UTC)
+	if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
+		return "is not currently valid"
+	if get_key_algorithm(cert.public_key()) is None:
+		return f"key is not of an allowed method: {', '.join(SigningAlgorithm)}"
+	basic_constraints = _get_extension(cert, x509.BasicConstraints)
+	if basic_constraints is None or not basic_constraints.ca:
+		return "is not a CA"
+	if basic_constraints.path_length != 0:
+		return "must have a path length of 0 to issue signer certificates directly"
+	key_usage = _get_extension(cert, x509.KeyUsage)
+	if key_usage is None or not key_usage.key_cert_sign:
+		return "is not allowed to sign certificates"
+	eku = _get_extension(cert, x509.ExtendedKeyUsage)
+	if eku is None or x509.OID_CODE_SIGNING not in eku or required_eku not in eku:
 		return "is not authorized for this type of signature"
 	return ""
 

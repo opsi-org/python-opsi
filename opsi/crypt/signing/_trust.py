@@ -128,3 +128,55 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 		store.trusted_roots.extend(shipped_anchors)
 	store.trusted_roots.extend(local_anchors)
 	return store
+
+
+def revoke_fingerprint(local: Path, fingerprint: str) -> bool:
+	"""
+	Block `fingerprint` immediately in the local `trust.toml` of the administrator (PKG-TRUST-12).
+
+	Creates `local` and its parent directory if they do not exist yet. Keeps the rest of an existing
+	file (anchors, `mode`, comments) unchanged.
+
+	Parameters
+	----------
+	local : Path
+		The `trust.toml` managed by the administrator, for example `SIGNING_TRUST_LOCAL_FILE`.
+	fingerprint : str
+		The SHA-256 fingerprint of the certificate to block, as 64 hex digits.
+
+	Returns
+	-------
+	bool : `True` if the fingerprint was newly added, `False` if it was already blocked.
+
+	Raises
+	------
+	SigningError
+		If `fingerprint` is not a valid SHA-256 fingerprint, or the file cannot be read or written.
+	"""
+	fingerprint = fingerprint.strip().lower()
+	if len(fingerprint) != 64 or any(char not in "0123456789abcdef" for char in fingerprint):
+		raise SigningError(f"'{fingerprint}' is not a valid SHA-256 fingerprint (64 hex digits)")
+	if local.exists():
+		try:
+			doc = tomlkit.loads(local.read_text(encoding="utf-8"))
+		except Exception as err:
+			raise SigningError(f"Could not read '{local}': {err}") from err
+	else:
+		doc = tomlkit.document()
+	revoked = doc.get("revoked")
+	if not isinstance(revoked, dict):
+		revoked = tomlkit.table()
+		doc["revoked"] = revoked
+	fingerprints = revoked.get("fingerprints")
+	if not isinstance(fingerprints, list):
+		fingerprints = tomlkit.array()
+		revoked["fingerprints"] = fingerprints
+	if fingerprint in {str(item).strip().lower() for item in fingerprints}:
+		return False
+	fingerprints.append(fingerprint)
+	try:
+		local.parent.mkdir(parents=True, exist_ok=True)
+		local.write_text(tomlkit.dumps(doc), encoding="utf-8")
+	except OSError as err:
+		raise SigningError(f"Could not write '{local}': {err}") from err
+	return True

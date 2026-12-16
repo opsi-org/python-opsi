@@ -366,6 +366,14 @@ def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
 	return cert.fingerprint(hashes.SHA256()).hex().lower()
 
 
+def public_key_fingerprint_sha256(public_key: CertPublicKey) -> str:
+	"""SHA-256 fingerprint of the DER encoded `SubjectPublicKeyInfo`, for a key that has no certificate yet (for example a CSR)."""
+	der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+	digest = hashes.Hash(hashes.SHA256())
+	digest.update(der)
+	return digest.finalize().hex().lower()
+
+
 def format_signer_name(name: x509.Name) -> str:
 	"""
 	Human-readable form of the name of a signer or its issuer - rfc4514_string() alone renders
