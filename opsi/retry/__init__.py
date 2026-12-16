@@ -12,6 +12,7 @@ from opsi.retry._retry import (
 	add_retry_hook,
 	get_retry_config,
 	get_retry_hooks,
+	http_retry_backoff,
 	remove_retry_hook,
 	retry,
 )
@@ -25,6 +26,7 @@ __all__ = [
 	"add_retry_hook",
 	"get_retry_config",
 	"get_retry_hooks",
+	"http_retry_backoff",
 	"remove_retry_hook",
 	"retry",
 ]
