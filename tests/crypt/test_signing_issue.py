@@ -129,6 +129,53 @@ def test_issue_signing_certificate_rejects_an_unordered_chain() -> None:
 		issue_signing_certificate(csr, ca_key=ca_key, ca_cert_chain=[ca_cert, other_cert], days=1)
 
 
+def test_issue_signing_certificate_rejects_a_key_that_does_not_match_the_ca_certificate() -> None:
+	pki = SigningPki.create()
+	ca_cert, _ = pki.issue_ca()
+	other_key = generate_signing_keypair(pki.algorithm)
+	csr = _csr()
+
+	with pytest.raises(SigningError, match="does not match"):
+		issue_signing_certificate(csr, ca_key=other_key, ca_cert_chain=[ca_cert], days=1)
+
+
+def test_issue_signing_certificate_rejects_a_ca_that_expires_in_less_than_a_day() -> None:
+	pki = SigningPki.create(root_valid_days=10)
+	key = generate_signing_keypair(pki.algorithm)
+	now = datetime.datetime.now(datetime.UTC)
+	builder = (
+		x509.CertificateBuilder()
+		.subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "almost expired intermediate")]))
+		.issuer_name(pki.root_cert.subject)
+		.public_key(key.public_key())
+		.serial_number(x509.random_serial_number())
+		.not_valid_before(now - datetime.timedelta(days=1))
+		.not_valid_after(now + datetime.timedelta(hours=1))
+		.add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+		.add_extension(
+			x509.KeyUsage(
+				digital_signature=False,
+				content_commitment=False,
+				key_encipherment=False,
+				data_encipherment=False,
+				key_agreement=False,
+				key_cert_sign=True,
+				crl_sign=True,
+				encipher_only=False,
+				decipher_only=False,
+			),
+			critical=True,
+		)
+		.add_extension(x509.ExtendedKeyUsage([x509.OID_CODE_SIGNING, EKU_OPSI_PACKAGE]), critical=False)
+	)
+	hash_algorithm = None if pki.algorithm == SigningAlgorithm.ML_DSA_87 else hashes.SHA384()
+	ca_cert = builder.sign(pki.root_key, hash_algorithm)
+	csr = _csr()
+
+	with pytest.raises(SigningError, match="less than one day"):
+		issue_signing_certificate(csr, ca_key=key, ca_cert_chain=[ca_cert], days=None)
+
+
 def test_check_ca_for_issuing_rejects_an_expired_certificate() -> None:
 	pki = SigningPki.create(root_valid_days=3650)
 	now = datetime.datetime.now(datetime.UTC)

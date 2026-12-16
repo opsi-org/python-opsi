@@ -363,11 +363,17 @@ def create_server_cert_signing_request(
 
 
 def cert_fingerprint_sha256(cert: x509.Certificate) -> str:
+	"""SHA-256 fingerprint of the DER encoded certificate. Use this to identify a certificate, for example to pass to `revoke_fingerprint`."""
 	return cert.fingerprint(hashes.SHA256()).hex().lower()
 
 
 def public_key_fingerprint_sha256(public_key: CertPublicKey) -> str:
-	"""SHA-256 fingerprint of the DER encoded `SubjectPublicKeyInfo`, for a key that has no certificate yet (for example a CSR)."""
+	"""
+	SHA-256 fingerprint of the DER encoded `SubjectPublicKeyInfo`, for a key that has no certificate yet
+	(for example a CSR). This is a different value than `cert_fingerprint_sha256` of the resulting
+	certificate: never pass the result of this function to `revoke_fingerprint`, which expects a
+	certificate fingerprint.
+	"""
 	der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 	digest = hashes.Hash(hashes.SHA256())
 	digest.update(der)

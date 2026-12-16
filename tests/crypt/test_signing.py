@@ -525,6 +525,25 @@ def test_revoke_fingerprint_rejects_an_invalid_fingerprint(tmp_path: Path) -> No
 		revoke_fingerprint(tmp_path / "trust.toml", "not-a-fingerprint")
 
 
+def test_revoke_fingerprint_rejects_a_malformed_existing_file(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	local.write_text("this is not valid toml [[[", encoding="utf-8")
+
+	with pytest.raises(SigningError, match="Could not read"):
+		revoke_fingerprint(local, "ab" * 32)
+
+
+def test_load_trust_store_strips_whitespace_from_revoked_fingerprints(tmp_path: Path, signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+	fingerprint = cert_fingerprint_sha256(cert)
+	local = tmp_path / "trust.toml"
+	local.write_text(f'[revoked]\nfingerprints = [" {fingerprint} "]\n', encoding="utf-8")
+
+	store = load_trust_store(None, local)
+
+	assert store.is_revoked(cert)
+
+
 def test_revoke_fingerprint_takes_effect_in_load_trust_store(tmp_path: Path, signing_pki: SigningPki) -> None:
 	local = tmp_path / "trust.toml"
 	cert, _ = signing_pki.issue_signer()

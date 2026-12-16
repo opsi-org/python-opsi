@@ -11,6 +11,7 @@ The trust store is shared by all signed objects (packages, repository metadata).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -123,7 +124,9 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 			local_anchors = _load_anchors(toml_path, doc)
 		else:
 			shipped_anchors = _load_anchors(toml_path, doc)
-		store.revoked_fingerprints.update(fingerprint.lower() for fingerprint in doc.get("revoked", {}).get("fingerprints", []))
+		store.revoked_fingerprints.update(
+			str(fingerprint).strip().lower() for fingerprint in doc.get("revoked", {}).get("fingerprints", [])
+		)
 	if uib_anchor_enabled:
 		store.trusted_roots.extend(shipped_anchors)
 	store.trusted_roots.extend(local_anchors)
@@ -174,9 +177,12 @@ def revoke_fingerprint(local: Path, fingerprint: str) -> bool:
 	if fingerprint in {str(item).strip().lower() for item in fingerprints}:
 		return False
 	fingerprints.append(fingerprint)
+	tmp_file = local.with_name(local.name + ".tmp")
 	try:
 		local.parent.mkdir(parents=True, exist_ok=True)
-		local.write_text(tomlkit.dumps(doc), encoding="utf-8")
+		tmp_file.write_text(tomlkit.dumps(doc), encoding="utf-8")
+		os.replace(tmp_file, local)
 	except OSError as err:
+		tmp_file.unlink(missing_ok=True)
 		raise SigningError(f"Could not write '{local}': {err}") from err
 	return True

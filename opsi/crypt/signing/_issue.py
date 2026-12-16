@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, cast
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from opsi.crypt.signing._algorithm import SigningAlgorithm, SigningPrivateKey, SigningPublicKey, get_key_algorithm, is_issued_by
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
 
 ISSUANCE_DEFAULT_VALIDITY_DAYS = 365
 ISSUANCE_MAX_VALIDITY_DAYS = 730
+
+_SPKI = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
 
 
 def read_signing_request(csr_file: Path | str) -> x509.CertificateSigningRequest:
@@ -111,6 +114,8 @@ def issue_signing_certificate(
 			raise SigningError("The certificates of the intermediate CA are not in order")
 	if get_key_algorithm(ca_key) is None:
 		raise SigningError(f"The key of the intermediate CA is not of an allowed method: {', '.join(SigningAlgorithm)}")
+	if ca_key.public_key().public_bytes(*_SPKI) != ca_cert.public_key().public_bytes(*_SPKI):
+		raise SigningError("The key of the intermediate CA does not match 'ca_cert_chain[0]'")
 
 	if days is not None:
 		if not (1 <= days <= ISSUANCE_MAX_VALIDITY_DAYS):
@@ -130,6 +135,10 @@ def issue_signing_certificate(
 			)
 		not_after = ca_cert.not_valid_after_utc
 	actual_days = (not_after - not_before).days
+	if actual_days < 1:
+		raise SigningError(
+			f"The intermediate CA expires in less than one day (at {ca_cert.not_valid_after_utc.isoformat()}), cannot issue a certificate"
+		)
 
 	builder = (
 		x509.CertificateBuilder()
