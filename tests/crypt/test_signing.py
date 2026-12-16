@@ -63,8 +63,8 @@ def test_verify_signature_document_reports_fingerprint_and_method_for_every_sign
 	result = _verify(doc, signing_pki.trust_store)
 
 	assert len(result.signers) == 1
-	assert result.signers[0].fingerprint == cert_fingerprint_sha256(cert)
-	assert result.signers[0].method == signing_pki.algorithm
+	assert result.signers[0].fingerprint_sha256 == cert_fingerprint_sha256(cert)
+	assert result.signers[0].signature_algorithm == signing_pki.algorithm
 
 
 def test_verify_signature_document_rejects_tampered_data(signing_pki: SigningPki) -> None:
