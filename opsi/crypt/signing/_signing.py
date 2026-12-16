@@ -71,6 +71,8 @@ class SignerInfo:
 	not_valid_before: str = ""
 	not_valid_after: str = ""
 	expired: bool = False
+	fingerprint_sha256: str = ""
+	signature_algorithm: str = ""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -515,6 +517,8 @@ def verify_signature_document(
 			not_valid_before=not_before.isoformat(),
 			not_valid_after=not_after.isoformat(),
 			expired=now < not_before or now > not_after,
+			fingerprint_sha256=cert_fingerprint_sha256(signer_cert),
+			signature_algorithm=entry["signature_algorithm"],
 		)
 		signers.append(info)
 		signer_public_key = signer_cert.public_key()
