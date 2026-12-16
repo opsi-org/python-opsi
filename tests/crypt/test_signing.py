@@ -520,6 +520,7 @@ def test_revoke_fingerprint_preserves_the_rest_of_an_existing_file(tmp_path: Pat
 	assert '"ef' + "ef" * 31 + '"' in content
 
 
+@pytest.mark.posix
 def test_revoke_fingerprint_keeps_the_permissions_of_an_existing_file(tmp_path: Path) -> None:
 	local = tmp_path / "trust.toml"
 	local.write_text('mode = "warn"\n')
