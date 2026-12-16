@@ -50,6 +50,8 @@ SIGNING_PENDING_KEY_FILE_NAME = "signing-key-pending.pem"
 SIGNING_CONFIG_FILE_NAME = "signing.toml"
 SIGNING_PASSPHRASE_ENV = "OPSI_SIGNING_PASSPHRASE"
 SIGNING_PASSPHRASE_FILE_ENV = "OPSI_SIGNING_PASSPHRASE_FILE"
+SIGNING_CA_PASSPHRASE_ENV = "OPSI_SIGNING_CA_PASSPHRASE"
+SIGNING_CA_PASSPHRASE_FILE_ENV = "OPSI_SIGNING_CA_PASSPHRASE_FILE"
 SIGNING_MAX_CERTS_IN_FILE = 3
 
 
@@ -134,14 +136,26 @@ def _external_signer(config: dict[str, Any], config_file: Path) -> ExternalComma
 	)
 
 
-def resolve_signing_passphrase(passphrase: str | Callable[[], str] | None = None) -> str:
+def resolve_signing_passphrase(
+	passphrase: str | Callable[[], str] | None = None,
+	*,
+	file_env: str = SIGNING_PASSPHRASE_FILE_ENV,
+	value_env: str = SIGNING_PASSPHRASE_ENV,
+) -> str:
 	"""
 	Return the passphrase of a signing key.
 
 	The sources are used in this order: `passphrase` if it is a string, the content of the file named in
-	`OPSI_SIGNING_PASSPHRASE_FILE` (without the line break at the end), `OPSI_SIGNING_PASSPHRASE`, and `passphrase`
-	if it is a function that asks for it. Use this for a new key as well, so that the passphrase is the same
-	one that `load_signing_identity` finds later.
+	`file_env` (without the line break at the end), `value_env`, and `passphrase` if it is a function that
+	asks for it. Use this for a new key as well, so that the passphrase is the same one that
+	`load_signing_identity` finds later.
+
+	Parameters
+	----------
+	file_env, value_env : str
+		Names of the environment variables to check. The defaults are `OPSI_SIGNING_PASSPHRASE_FILE` and
+		`OPSI_SIGNING_PASSPHRASE`. Pass different names for a different key, for example the key of an
+		intermediate CA (PKG-ISS-6), so that it cannot be mixed up with the passphrase of a signer.
 
 	Raises
 	------
@@ -150,22 +164,27 @@ def resolve_signing_passphrase(passphrase: str | Callable[[], str] | None = None
 	"""
 	if isinstance(passphrase, str):
 		return passphrase
-	passphrase_file = os.environ.get(SIGNING_PASSPHRASE_FILE_ENV)
+	passphrase_file = os.environ.get(file_env)
 	if passphrase_file:
 		try:
 			return Path(passphrase_file).read_text(encoding="utf-8").rstrip("\r\n")
 		except OSError as err:
 			raise SigningError(f"Could not read the passphrase file '{passphrase_file}': {err}") from err
-	value = os.environ.get(SIGNING_PASSPHRASE_ENV)
+	value = os.environ.get(value_env)
 	if value:
 		return value
 	if callable(passphrase):
 		return passphrase()
-	raise SigningError(f"A passphrase is required: pass it, set {SIGNING_PASSPHRASE_FILE_ENV} or {SIGNING_PASSPHRASE_ENV}")
+	raise SigningError(f"A passphrase is required: pass it, set {file_env} or {value_env}")
 
 
 def _load_private_key(
-	key_file: Path, passphrase: str | Callable[[], str] | None, *, allow_open_permissions: bool
+	key_file: Path,
+	passphrase: str | Callable[[], str] | None,
+	*,
+	allow_open_permissions: bool,
+	file_env: str = SIGNING_PASSPHRASE_FILE_ENV,
+	value_env: str = SIGNING_PASSPHRASE_ENV,
 ) -> tuple[SigningPrivateKey, str | None]:
 	"""Load a key. Return it with the passphrase that decrypted it, or `None` if the key is not encrypted."""
 	if not key_file.is_file():
@@ -179,7 +198,7 @@ def _load_private_key(
 		)
 	password = None
 	if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in data:
-		password = resolve_signing_passphrase(passphrase)
+		password = resolve_signing_passphrase(passphrase, file_env=file_env, value_env=value_env)
 	else:
 		logger.warning("The signing key '%s' is not encrypted", key_file)
 	try:
@@ -189,6 +208,32 @@ def _load_private_key(
 	if get_key_algorithm(key) is None:
 		raise SigningError(f"The signing key '{key_file}' is not of an allowed method: {', '.join(SigningAlgorithm)}")
 	return key, password  # ty: ignore[invalid-explicit-return]
+
+
+def load_signing_key(
+	key_file: Path | str,
+	passphrase: str | Callable[[], str] | None = None,
+	*,
+	allow_open_permissions: bool = False,
+	file_env: str = SIGNING_PASSPHRASE_FILE_ENV,
+	value_env: str = SIGNING_PASSPHRASE_ENV,
+) -> SigningPrivateKey:
+	"""
+	Load a private key file (PKCS#8 PEM) that is not part of a signing identity directory.
+
+	Use this for the key of an intermediate CA (`--ca-key`, PKG-ISS-6), with `file_env`/`value_env` set to
+	`SIGNING_CA_PASSPHRASE_FILE_ENV`/`SIGNING_CA_PASSPHRASE_ENV`, since those names differ from the ones
+	of a signer's own key.
+
+	Raises
+	------
+	SigningError
+		If the file does not exist, is not of an allowed method, or the passphrase is wrong.
+	"""
+	key, _ = _load_private_key(
+		Path(key_file), passphrase, allow_open_permissions=allow_open_permissions, file_env=file_env, value_env=value_env
+	)
+	return key
 
 
 def load_cert_chain(cert_file: Path | str) -> list[Certificate]:

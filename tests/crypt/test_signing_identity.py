@@ -17,6 +17,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from opsi.crypt.signing import (
 	SigningAlgorithm,
@@ -28,11 +29,14 @@ from opsi.crypt.signing import (
 	load_cert_chain,
 	load_pending_key,
 	load_signing_identity,
+	load_signing_key,
 	resolve_signing_passphrase,
 	save_pending_key,
 	save_signing_identity,
 )
 from opsi.crypt.signing._identity import (
+	SIGNING_CA_PASSPHRASE_ENV,
+	SIGNING_CA_PASSPHRASE_FILE_ENV,
 	SIGNING_CERT_FILE_NAME,
 	SIGNING_CONFIG_FILE_NAME,
 	SIGNING_KEY_FILE_NAME,
@@ -48,6 +52,7 @@ from opsi.testing.helper import log_stream
 from tests.conftest import SigningPki
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+_SPKI = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
 
 
 def _identity_dir(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None = "secret") -> Path:
@@ -524,6 +529,44 @@ def test_resolve_signing_passphrase_raises_without_a_source_or_with_an_unreadabl
 	monkeypatch.setenv(SIGNING_PASSPHRASE_FILE_ENV, str(tmp_path / "missing"))
 	with pytest.raises(SigningError, match="Could not read the passphrase file"):
 		resolve_signing_passphrase()
+
+
+def test_resolve_signing_passphrase_uses_different_environment_variables_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setenv(SIGNING_PASSPHRASE_ENV, "signer passphrase")
+	monkeypatch.setenv(SIGNING_CA_PASSPHRASE_ENV, "ca passphrase")
+
+	assert resolve_signing_passphrase() == "signer passphrase"
+	assert resolve_signing_passphrase(file_env=SIGNING_CA_PASSPHRASE_FILE_ENV, value_env=SIGNING_CA_PASSPHRASE_ENV) == "ca passphrase"
+
+
+@posix_only
+def test_load_signing_key_reads_a_key_file(tmp_path: Path, signing_pki: SigningPki) -> None:
+	key_file = tmp_path / "ca-key.pem"
+	key_file.write_bytes(as_pem(signing_pki.root_key).encode("ascii"))
+	key_file.chmod(0o600)
+
+	loaded = load_signing_key(key_file)
+
+	assert loaded.public_key().public_bytes(*_SPKI) == signing_pki.root_key.public_key().public_bytes(*_SPKI)
+
+
+def test_load_signing_key_raises_for_a_missing_file(tmp_path: Path) -> None:
+	with pytest.raises(SigningError, match="does not exist"):
+		load_signing_key(tmp_path / "missing.pem")
+
+
+@posix_only
+def test_load_signing_key_uses_the_ca_passphrase_environment_variables(
+	tmp_path: Path, signing_pki: SigningPki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	key_file = tmp_path / "ca-key.pem"
+	key_file.write_bytes(as_pem(signing_pki.root_key, "ca secret").encode("ascii"))
+	key_file.chmod(0o600)
+	monkeypatch.setenv(SIGNING_CA_PASSPHRASE_ENV, "ca secret")
+
+	loaded = load_signing_key(key_file, file_env=SIGNING_CA_PASSPHRASE_FILE_ENV, value_env=SIGNING_CA_PASSPHRASE_ENV)
+
+	assert loaded.public_key().public_bytes(*_SPKI) == signing_pki.root_key.public_key().public_bytes(*_SPKI)
 
 
 def _pending_key_and_chain(

@@ -16,7 +16,14 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
-from opsi.crypt.signing import EKU_OPSI_PACKAGE, SigningAlgorithm, describe_signer_certificate, generate_signing_keypair, load_trust_store
+from opsi.crypt.signing import (
+	EKU_OPSI_PACKAGE,
+	SigningAlgorithm,
+	describe_signer_certificate,
+	generate_signing_keypair,
+	load_trust_store,
+	revoke_fingerprint,
+)
 from opsi.crypt.signing._signing import (
 	SIGNING_SCHEMA_VERSION,
 	add_signature_to_document,
@@ -482,6 +489,81 @@ def test_load_trust_store_raises_on_invalid_required_methods(tmp_path: Path, val
 
 	with pytest.raises(SigningError, match="Invalid required_methods"):
 		load_trust_store(None, toml_path)
+
+
+def test_revoke_fingerprint_creates_a_missing_file(tmp_path: Path) -> None:
+	local = tmp_path / "signing-trust" / "trust.toml"
+
+	assert revoke_fingerprint(local, "AB" * 32) is True
+	assert local.read_text() == '[revoked]\nfingerprints = ["' + "ab" * 32 + '"]\n'
+
+
+def test_revoke_fingerprint_is_idempotent(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	fingerprint = "cd" * 32
+
+	assert revoke_fingerprint(local, fingerprint) is True
+	assert revoke_fingerprint(local, fingerprint.upper()) is False
+	assert revoke_fingerprint(local, fingerprint) is False
+	assert local.read_text().count(fingerprint) == 1
+
+
+def test_revoke_fingerprint_preserves_the_rest_of_an_existing_file(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	local.write_text('mode = "enforce"\n\n[[anchor]]\nname = "own"\nfile = "own.pem"\n')
+
+	revoke_fingerprint(local, "ef" * 32)
+
+	content = local.read_text()
+	assert 'mode = "enforce"' in content
+	assert 'name = "own"' in content
+	assert '"ef' + "ef" * 31 + '"' in content
+
+
+def test_revoke_fingerprint_keeps_the_permissions_of_an_existing_file(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	local.write_text('mode = "warn"\n')
+	local.chmod(0o640)
+
+	revoke_fingerprint(local, "ef" * 32)
+
+	assert local.stat().st_mode & 0o777 == 0o640
+	assert not local.with_name("trust.toml.tmp").exists()
+
+
+def test_revoke_fingerprint_rejects_an_invalid_fingerprint(tmp_path: Path) -> None:
+	with pytest.raises(SigningError, match="not a valid SHA-256 fingerprint"):
+		revoke_fingerprint(tmp_path / "trust.toml", "not-a-fingerprint")
+
+
+def test_revoke_fingerprint_rejects_a_malformed_existing_file(tmp_path: Path) -> None:
+	local = tmp_path / "trust.toml"
+	local.write_text("this is not valid toml [[[", encoding="utf-8")
+
+	with pytest.raises(SigningError, match="Could not read"):
+		revoke_fingerprint(local, "ab" * 32)
+
+
+def test_load_trust_store_strips_whitespace_from_revoked_fingerprints(tmp_path: Path, signing_pki: SigningPki) -> None:
+	cert, _ = signing_pki.issue_signer()
+	fingerprint = cert_fingerprint_sha256(cert)
+	local = tmp_path / "trust.toml"
+	local.write_text(f'[revoked]\nfingerprints = [" {fingerprint} "]\n', encoding="utf-8")
+
+	store = load_trust_store(None, local)
+
+	assert store.is_revoked(cert)
+
+
+def test_revoke_fingerprint_takes_effect_in_load_trust_store(tmp_path: Path, signing_pki: SigningPki) -> None:
+	local = tmp_path / "trust.toml"
+	cert, _ = signing_pki.issue_signer()
+	fingerprint = cert_fingerprint_sha256(cert)
+
+	revoke_fingerprint(local, fingerprint)
+	store = load_trust_store(None, local)
+
+	assert store.is_revoked(cert)
 
 
 def test_verify_signature_document_requires_a_valid_signature_of_each_required_method(signing_pki: SigningPki) -> None:

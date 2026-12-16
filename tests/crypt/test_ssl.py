@@ -9,22 +9,24 @@ This file is part of opsi - https://www.opsi.org
 
 import ipaddress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509 import verification
 
 from opsi.crypt.signing import SigningAlgorithm, generate_signing_keypair
 from opsi.crypt.ssl import (
 	as_pem,
+	cert_fingerprint_sha256,
 	create_ca,
 	create_server_cert,
 	create_server_cert_signing_request,
 	create_x509_name,
 	is_self_signed,
+	public_key_fingerprint_sha256,
 	read_certs_from_file,
 	read_key_from_file,
 	write_certs_to_file,
@@ -279,3 +281,34 @@ def test_create_ca_and_server_cert_with_signing_key(algorithm: SigningAlgorithm,
 	assert read_key_from_file(key_file, "passphrase").public_key().public_bytes(
 		serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
 	) == key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def test_cert_fingerprint_sha256_is_a_64_character_hex_digest() -> None:
+	cert, _ = create_ca(subject={"CN": "opsi CA"}, valid_days=1)
+
+	fingerprint = cert_fingerprint_sha256(cert)
+
+	assert len(fingerprint) == 64
+	assert all(char in "0123456789abcdef" for char in fingerprint)
+	assert fingerprint == cert.fingerprint(hashes.SHA256()).hex().lower()
+
+
+def test_public_key_fingerprint_sha256_differs_from_the_resulting_certificate_fingerprint() -> None:
+	_, key = create_server_cert_signing_request(subject={"CN": "test server"}, ip_addresses=set(), hostnames=set())
+	ca_cert, ca_key = create_ca(subject={"CN": "opsi CA"}, valid_days=1)
+	cert, _ = create_server_cert(
+		subject={"CN": "test server"},
+		valid_days=1,
+		ip_addresses=set(),
+		hostnames=set(),
+		ca_key=ca_key,
+		ca_cert=ca_cert,
+		public_key=key.public_key(),
+	)
+
+	public_key_fingerprint = public_key_fingerprint_sha256(key.public_key())
+
+	assert len(public_key_fingerprint) == 64
+	assert public_key_fingerprint != cert_fingerprint_sha256(cert)
+	# Same public key, same SPKI fingerprint, regardless of the certificate wrapping it.
+	assert public_key_fingerprint == public_key_fingerprint_sha256(cast(rsa.RSAPublicKey, cert.public_key()))

@@ -11,6 +11,8 @@ The trust store is shared by all signed objects (packages, repository metadata).
 
 from __future__ import annotations
 
+import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -123,8 +125,73 @@ def load_trust_store(shipped: Path | None = None, local: Path | None = None) -> 
 			local_anchors = _load_anchors(toml_path, doc)
 		else:
 			shipped_anchors = _load_anchors(toml_path, doc)
-		store.revoked_fingerprints.update(fingerprint.lower() for fingerprint in doc.get("revoked", {}).get("fingerprints", []))
+		store.revoked_fingerprints.update(
+			str(fingerprint).strip().lower() for fingerprint in doc.get("revoked", {}).get("fingerprints", [])
+		)
 	if uib_anchor_enabled:
 		store.trusted_roots.extend(shipped_anchors)
 	store.trusted_roots.extend(local_anchors)
 	return store
+
+
+def revoke_fingerprint(local: Path, fingerprint: str) -> bool:
+	"""
+	Block `fingerprint` immediately in the local `trust.toml` of the administrator (PKG-TRUST-12).
+
+	Creates `local` and its parent directory if they do not exist yet. Keeps the rest of an existing
+	file (anchors, `mode`, comments) unchanged.
+
+	Parameters
+	----------
+	local : Path
+		The `trust.toml` managed by the administrator, for example `SIGNING_TRUST_LOCAL_FILE`.
+	fingerprint : str
+		The SHA-256 fingerprint of the certificate to block, as 64 hex digits.
+
+	Returns
+	-------
+	bool : `True` if the fingerprint was newly added, `False` if it was already blocked.
+
+	Raises
+	------
+	SigningError
+		If `fingerprint` is not a valid SHA-256 fingerprint, or the file cannot be read or written.
+	"""
+	fingerprint = fingerprint.strip().lower()
+	if len(fingerprint) != 64 or any(char not in "0123456789abcdef" for char in fingerprint):
+		raise SigningError(f"'{fingerprint}' is not a valid SHA-256 fingerprint (64 hex digits)")
+	if local.exists():
+		try:
+			doc = tomlkit.loads(local.read_text(encoding="utf-8"))
+		except Exception as err:
+			raise SigningError(f"Could not read '{local}': {err}") from err
+	else:
+		doc = tomlkit.document()
+	revoked = doc.get("revoked")
+	if not isinstance(revoked, dict):
+		revoked = tomlkit.table()
+		doc["revoked"] = revoked
+	fingerprints = revoked.get("fingerprints")
+	if not isinstance(fingerprints, list):
+		fingerprints = tomlkit.array()
+		revoked["fingerprints"] = fingerprints
+	if fingerprint in {str(item).strip().lower() for item in fingerprints}:
+		return False
+	fingerprints.append(fingerprint)
+	tmp_file = local.with_name(local.name + ".tmp")
+	try:
+		local.parent.mkdir(parents=True, exist_ok=True)
+		tmp_file.write_text(tomlkit.dumps(doc), encoding="utf-8")
+		if local.exists():
+			# Keep the permissions and the owner of the existing file
+			shutil.copymode(local, tmp_file)
+			stat = local.stat()
+			try:
+				os.chown(tmp_file, stat.st_uid, stat.st_gid)
+			except PermissionError:
+				pass
+		os.replace(tmp_file, local)
+	except OSError as err:
+		tmp_file.unlink(missing_ok=True)
+		raise SigningError(f"Could not write '{local}': {err}") from err
+	return True
