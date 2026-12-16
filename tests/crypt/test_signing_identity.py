@@ -9,7 +9,6 @@ Tests for the signing identity of opsi.crypt.signing
 
 import datetime
 import os
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -51,7 +50,6 @@ from opsi.logging import LOG_WARNING
 from opsi.testing.helper import log_stream
 from tests.conftest import SigningPki
 
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 _SPKI = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
 
 
@@ -66,7 +64,7 @@ def _no_passphrase_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 	monkeypatch.delenv(SIGNING_PASSPHRASE_FILE_ENV, raising=False)
 
 
-@posix_only
+@pytest.mark.posix
 def test_get_signing_dir_uses_xdg_config_home_or_the_home_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 	monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 	assert get_signing_dir() == tmp_path / "config" / "opsi" / "signing"
@@ -86,7 +84,7 @@ def test_get_signing_dir_uses_appdata_on_windows(monkeypatch: pytest.MonkeyPatch
 		assert get_signing_dir() == Path("C:\\Users\\test\\AppData\\Roaming") / "opsi" / "signing"
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
 def test_save_and_load_signing_identity(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None) -> None:
 	cert, key = signing_pki.issue_signer()
@@ -104,7 +102,7 @@ def test_save_and_load_signing_identity(tmp_path: Path, signing_pki: SigningPki,
 	check_signature_entry(doc["signatures"][0], doc["data"])
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_ignores_root_certificate_in_the_file(tmp_path: Path, signing_pki: SigningPki) -> None:
 	cert, _ = signing_pki.issue_signer()
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
@@ -115,7 +113,7 @@ def test_load_signing_identity_ignores_root_certificate_in_the_file(tmp_path: Pa
 	assert identity.cert_chain == [cert]
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_rejects_more_than_three_certificates(tmp_path: Path, signing_pki: SigningPki) -> None:
 	cert, _ = signing_pki.issue_signer()
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
@@ -126,7 +124,7 @@ def test_load_signing_identity_rejects_more_than_three_certificates(tmp_path: Pa
 		load_signing_identity(directory)
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_warns_about_unencrypted_key(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
 
@@ -136,7 +134,7 @@ def test_load_signing_identity_warns_about_unencrypted_key(tmp_path: Path, signi
 	assert "is not encrypted" in stream.getvalue()
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_uses_passphrase_sources_in_order(
 	tmp_path: Path, signing_pki: SigningPki, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -163,7 +161,7 @@ def test_load_signing_identity_uses_passphrase_sources_in_order(
 	load_signing_identity(directory, passphrase="secret")
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_raises_without_or_with_wrong_passphrase(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase="secret")
 
@@ -173,7 +171,7 @@ def test_load_signing_identity_raises_without_or_with_wrong_passphrase(tmp_path:
 		load_signing_identity(directory, passphrase="wrong")
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_raises_if_the_passphrase_file_cannot_be_read(
 	tmp_path: Path, signing_pki: SigningPki, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -184,7 +182,7 @@ def test_load_signing_identity_raises_if_the_passphrase_file_cannot_be_read(
 		load_signing_identity(directory)
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_rejects_legacy_encryption(tmp_path: Path) -> None:
 	pki = SigningPki.create(algorithm=SigningAlgorithm.ECDSA_SHA384)
 	directory = _identity_dir(tmp_path, pki, passphrase=None)
@@ -199,7 +197,7 @@ def test_load_signing_identity_rejects_legacy_encryption(tmp_path: Path) -> None
 		load_signing_identity(directory, passphrase="secret")
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_rejects_key_of_a_method_that_is_not_allowed(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
 	(directory / SIGNING_KEY_FILE_NAME).write_text(as_pem(ec.generate_private_key(ec.SECP256R1())), encoding="utf-8")
@@ -208,7 +206,7 @@ def test_load_signing_identity_rejects_key_of_a_method_that_is_not_allowed(tmp_p
 		load_signing_identity(directory)
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("missing", [SIGNING_KEY_FILE_NAME, SIGNING_CERT_FILE_NAME])
 def test_load_signing_identity_raises_if_a_file_is_missing(tmp_path: Path, signing_pki: SigningPki, missing: str) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
@@ -223,7 +221,7 @@ def test_load_signing_identity_raises_if_the_directory_does_not_exist(tmp_path: 
 		load_signing_identity(tmp_path / "missing")
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("name", [None, SIGNING_KEY_FILE_NAME, SIGNING_CONFIG_FILE_NAME])
 def test_load_signing_identity_rejects_permissions_that_are_too_open(tmp_path: Path, signing_pki: SigningPki, name: str | None) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
@@ -241,7 +239,7 @@ def test_load_signing_identity_rejects_permissions_that_are_too_open(tmp_path: P
 	assert "accessible for group or others" in stream.getvalue()
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_identity_uses_the_external_command_of_the_configuration(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
 	config = directory / SIGNING_CONFIG_FILE_NAME
@@ -259,7 +257,7 @@ def test_load_signing_identity_uses_the_external_command_of_the_configuration(tm
 	)
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize(
 	("config", "message"),
 	[
@@ -281,7 +279,7 @@ def test_load_signing_identity_rejects_invalid_configuration(tmp_path: Path, sig
 		load_signing_identity(directory)
 
 
-@posix_only
+@pytest.mark.posix
 def test_save_signing_identity_does_not_overwrite_existing_files(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = _identity_dir(tmp_path, signing_pki)
 	original = (directory / SIGNING_KEY_FILE_NAME).read_bytes()
@@ -295,7 +293,7 @@ def test_save_signing_identity_does_not_overwrite_existing_files(tmp_path: Path,
 	assert load_signing_identity(directory, passphrase="other").cert_chain == [cert]
 
 
-@posix_only
+@pytest.mark.posix
 def test_save_signing_identity_rejects_directory_with_open_permissions(tmp_path: Path, signing_pki: SigningPki) -> None:
 	directory = tmp_path / "open"
 	directory.mkdir(mode=0o755)
@@ -326,7 +324,7 @@ def test_load_signing_identity_rejects_windows_acl_that_is_too_open(tmp_path: Pa
 		load_signing_identity(directory)
 
 
-@posix_only
+@pytest.mark.posix
 def test_save_signing_identity_restricts_the_acl_on_windows(tmp_path: Path, signing_pki: SigningPki) -> None:
 	cert, key = signing_pki.issue_signer()
 	restricted = []
@@ -352,7 +350,7 @@ def test_get_pending_key_file_is_next_to_the_signing_directory(monkeypatch: pyte
 	assert get_pending_key_file().parent == get_signing_dir().parent
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
 def test_save_and_load_pending_key(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None) -> None:
 	key = generate_signing_keypair(signing_pki.algorithm)
@@ -370,7 +368,7 @@ def test_save_and_load_pending_key(tmp_path: Path, signing_pki: SigningPki, pass
 _RAW_KEY = (serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
 
 
-@posix_only
+@pytest.mark.posix
 def test_save_pending_key_replaces_a_file_only_with_overwrite(tmp_path: Path) -> None:
 	key_file = tmp_path / "pending.pem"
 	key_file.write_text("old")
@@ -397,7 +395,7 @@ def test_load_pending_key_raises_if_there_is_none(tmp_path: Path) -> None:
 		load_pending_key(key_file=tmp_path / "pending.pem")
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
 def test_install_signing_identity(tmp_path: Path, signing_pki: SigningPki, passphrase: str | None) -> None:
 	key = generate_signing_keypair(signing_pki.algorithm)
@@ -417,7 +415,7 @@ def test_install_signing_identity(tmp_path: Path, signing_pki: SigningPki, passp
 	assert (b"ENCRYPTED PRIVATE KEY" in (tmp_path / "signing" / SIGNING_KEY_FILE_NAME).read_bytes()) == bool(passphrase)
 
 
-@posix_only
+@pytest.mark.posix
 def test_install_signing_identity_does_not_ask_for_a_passphrase_of_an_unencrypted_key(tmp_path: Path, signing_pki: SigningPki) -> None:
 	key = generate_signing_keypair(signing_pki.algorithm)
 	key_file = save_pending_key(key, key_file=tmp_path / "pending.pem")
@@ -429,7 +427,7 @@ def test_install_signing_identity_does_not_ask_for_a_passphrase_of_an_unencrypte
 	install_signing_identity([cert], passphrase=fail, directory=tmp_path / "signing", key_file=key_file)
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize(
 	("case", "message"),
 	[
@@ -470,7 +468,7 @@ def test_install_signing_identity_requires_a_pending_key(tmp_path: Path, signing
 		install_signing_identity([cert], directory=tmp_path / "signing", key_file=tmp_path / "pending.pem")
 
 
-@posix_only
+@pytest.mark.posix
 def test_install_signing_identity_replaces_an_existing_identity(tmp_path: Path, signing_pki: SigningPki) -> None:
 	old_cert, old_key = signing_pki.issue_signer("old signer")
 	save_signing_identity(old_key, [old_cert], tmp_path / "signing")
@@ -539,7 +537,7 @@ def test_resolve_signing_passphrase_uses_different_environment_variables_when_gi
 	assert resolve_signing_passphrase(file_env=SIGNING_CA_PASSPHRASE_FILE_ENV, value_env=SIGNING_CA_PASSPHRASE_ENV) == "ca passphrase"
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_key_reads_a_key_file(tmp_path: Path, signing_pki: SigningPki) -> None:
 	key_file = tmp_path / "ca-key.pem"
 	key_file.write_bytes(as_pem(signing_pki.root_key).encode("ascii"))
@@ -555,7 +553,7 @@ def test_load_signing_key_raises_for_a_missing_file(tmp_path: Path) -> None:
 		load_signing_key(tmp_path / "missing.pem")
 
 
-@posix_only
+@pytest.mark.posix
 def test_load_signing_key_uses_the_ca_passphrase_environment_variables(
 	tmp_path: Path, signing_pki: SigningPki, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -582,7 +580,7 @@ def _pending_key_and_chain(
 	return key_file, [cert]
 
 
-@posix_only
+@pytest.mark.posix
 def test_install_signing_identity_accepts_a_chain_that_leads_to_a_trust_anchor(tmp_path: Path, signing_pki: SigningPki) -> None:
 	key_file, chain = _pending_key_and_chain(tmp_path, signing_pki, with_intermediate=True)
 
@@ -592,7 +590,7 @@ def test_install_signing_identity_accepts_a_chain_that_leads_to_a_trust_anchor(t
 	assert load_signing_identity(tmp_path / "signing").cert_chain == chain
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("case", ["missing_intermediate", "unknown_root"])
 def test_install_signing_identity_refuses_an_untrusted_chain_in_enforce_mode(tmp_path: Path, signing_pki: SigningPki, case: str) -> None:
 	if case == "missing_intermediate":
@@ -610,7 +608,7 @@ def test_install_signing_identity_refuses_an_untrusted_chain_in_enforce_mode(tmp
 	assert not (tmp_path / "signing").exists()
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize(("mode", "installed", "warned"), [("warn", True, True), ("off", True, False)])
 def test_install_signing_identity_only_warns_or_skips_the_chain_check_in_other_modes(
 	tmp_path: Path, signing_pki: SigningPki, mode: str, installed: bool, warned: bool

@@ -20,8 +20,6 @@ import pytest
 from opsi.system.file.operation import write_private_file
 from opsi.system.file.operation._private import restrict_to_current_user_windows, windows_acl_violations
 
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
-
 
 def _fake_win32(dacl_aces: list[tuple[int, str]] | None, user_sid: str = "S-1-5-21-1-2-3-1001") -> dict[str, Any]:
 	"""Fake pywin32 modules. `dacl_aces` are the ACEs of the file as pairs of the ACE type and the SID, `None` is no ACL."""
@@ -85,7 +83,7 @@ def testrestrict_to_current_user_windows_sets_a_protected_acl_for_the_user_and_t
 	assert win32security.SetNamedSecurityInfo.call_args.args[5] is dacl
 
 
-@posix_only
+@pytest.mark.posix
 def test_write_private_file_is_only_accessible_for_the_user(tmp_path: Path) -> None:
 	path = tmp_path / "secret"
 
@@ -107,7 +105,7 @@ def test_write_private_file_does_not_replace_existing_file_by_default(tmp_path: 
 	assert os.listdir(tmp_path) == ["secret"]
 
 
-@posix_only
+@pytest.mark.posix
 def test_write_private_file_replaces_existing_file_if_overwrite(tmp_path: Path) -> None:
 	path = tmp_path / "secret"
 	path.write_bytes(b"original")

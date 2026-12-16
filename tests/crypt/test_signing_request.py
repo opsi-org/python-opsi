@@ -7,7 +7,6 @@
 Tests for the certificate signing request of opsi.crypt.signing
 """
 
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,7 +28,6 @@ from opsi.crypt.signing import (
 from opsi.crypt.signing._algorithm import SigningPrivateKey
 
 _SPKI = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 
 
 @pytest.fixture(params=list(SigningAlgorithm), ids=[algorithm.value for algorithm in SigningAlgorithm])
@@ -67,7 +65,7 @@ def test_create_signing_request_requires_common_name(signing_key: SigningPrivate
 		create_signing_request(signing_key, "")
 
 
-@posix_only
+@pytest.mark.posix
 @pytest.mark.parametrize("algorithm", list(SigningAlgorithm))
 @pytest.mark.parametrize("passphrase", [None, "secret"], ids=["unencrypted", "encrypted"])
 def test_request_signing_certificate(tmp_path: Path, algorithm: SigningAlgorithm, passphrase: str | None) -> None:
