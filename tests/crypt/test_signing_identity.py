@@ -255,6 +255,46 @@ def test_load_signing_identity_uses_the_external_command_of_the_configuration(tm
 	assert identity.signer == ExternalCommandSigner(
 		command=["/usr/bin/sign", "--key", "alias"], algorithm=SigningAlgorithm.ECDSA_SHA384, timeout=30
 	)
+	assert identity.source == "external"
+
+
+@pytest.mark.posix
+def test_load_signing_identity_key_source_auto_falls_back_to_file_without_signing_toml(tmp_path: Path, signing_pki: SigningPki) -> None:
+	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
+
+	identity = load_signing_identity(directory)
+
+	assert identity.source == "file"
+	assert isinstance(identity.signer, KeySigner)
+
+
+@pytest.mark.posix
+def test_load_signing_identity_key_source_overrides_signing_toml(tmp_path: Path, signing_pki: SigningPki) -> None:
+	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
+	config = directory / SIGNING_CONFIG_FILE_NAME
+	config.write_text('[key]\nsource = "external"\n[external]\ncommand = ["/usr/bin/sign"]\nalgorithm = "ML-DSA-87"\n', encoding="utf-8")
+	config.chmod(0o600)
+
+	identity = load_signing_identity(directory, key_source="file")
+
+	assert identity.source == "file"
+	assert isinstance(identity.signer, KeySigner)
+
+
+@pytest.mark.posix
+def test_load_signing_identity_key_source_external_requires_configuration(tmp_path: Path, signing_pki: SigningPki) -> None:
+	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
+
+	with pytest.raises(SigningError, match="needs the section"):
+		load_signing_identity(directory, key_source="external")
+
+
+@pytest.mark.posix
+def test_load_signing_identity_rejects_an_unknown_key_source_argument(tmp_path: Path, signing_pki: SigningPki) -> None:
+	directory = _identity_dir(tmp_path, signing_pki, passphrase=None)
+
+	with pytest.raises(SigningError, match="Unknown key source 'pkcs11'"):
+		load_signing_identity(directory, key_source="pkcs11")
 
 
 @pytest.mark.posix

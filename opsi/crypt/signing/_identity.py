@@ -66,10 +66,13 @@ class SigningIdentity:
 		The source of the signatures.
 	cert_chain : list[Certificate]
 		The signer certificate first, then intermediate certificates.
+	source : str
+		The key source that was actually chosen: "file" or "external".
 	"""
 
 	signer: Signer
 	cert_chain: list[Certificate]
+	source: str
 
 
 def get_signing_dir() -> Path:
@@ -263,7 +266,11 @@ def load_cert_chain(cert_file: Path | str) -> list[Certificate]:
 
 
 def load_signing_identity(
-	directory: Path | str | None = None, *, passphrase: str | Callable[[], str] | None = None, allow_open_permissions: bool = False
+	directory: Path | str | None = None,
+	*,
+	passphrase: str | Callable[[], str] | None = None,
+	allow_open_permissions: bool = False,
+	key_source: str = "auto",
 ) -> SigningIdentity:
 	"""
 	Load the signing identity of a user from `directory`.
@@ -292,12 +299,19 @@ def load_signing_identity(
 		the content of the file named in `OPSI_SIGNING_PASSPHRASE_FILE`, `OPSI_SIGNING_PASSPHRASE`, the function.
 	allow_open_permissions : bool, default: False
 		Only warn instead of raising an error if the permissions are too open.
+	key_source : str, default: "auto"
+		"auto" uses `[key] source` in `signing.toml` if it sets one, otherwise `signing-key.pem`. "file" or
+		"external" overrides `signing.toml` and selects that source directly. There is no fallback: if the
+		chosen source cannot be used, this raises instead of trying another one.
 
 	Raises
 	------
 	SigningError
-		If a file is missing or invalid, the permissions are too open, or the passphrase is wrong.
+		If a file is missing or invalid, the permissions are too open, the passphrase is wrong, or
+		`key_source` is not "auto", "file" or "external".
 	"""
+	if key_source not in ("auto", "file", "external"):
+		raise SigningError(f"Unknown key source '{key_source}', it must be 'auto', 'file' or 'external'")
 	directory = Path(directory) if directory else get_signing_dir()
 	if not directory.is_dir():
 		raise SigningError(f"No signing identity found, '{directory}' does not exist")
@@ -305,14 +319,15 @@ def load_signing_identity(
 	config_file = directory / SIGNING_CONFIG_FILE_NAME
 	config = _load_config(config_file, allow_open_permissions=allow_open_permissions)
 	key_config = config.get("key")
-	source = key_config.get("source", "file") if isinstance(key_config, dict) else "file"
+	configured_source = key_config.get("source") if isinstance(key_config, dict) else None
+	source = (configured_source or "file") if key_source == "auto" else key_source
 	cert_chain = load_cert_chain(directory / SIGNING_CERT_FILE_NAME)
 	if source == "external":
-		return SigningIdentity(signer=_external_signer(config, config_file), cert_chain=cert_chain)
+		return SigningIdentity(signer=_external_signer(config, config_file), cert_chain=cert_chain, source=source)
 	if source != "file":
 		raise SigningError(f"Unknown key source '{source}' in '{config_file}', it must be 'file' or 'external'")
 	key, _ = _load_private_key(directory / SIGNING_KEY_FILE_NAME, passphrase, allow_open_permissions=allow_open_permissions)
-	return SigningIdentity(signer=KeySigner(key), cert_chain=cert_chain)
+	return SigningIdentity(signer=KeySigner(key), cert_chain=cert_chain, source=source)
 
 
 def _save_private_file(path: Path, content: bytes, *, overwrite: bool) -> None:
