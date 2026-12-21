@@ -225,7 +225,9 @@ def test_integrate_windows_drivers(tmp_path: Path, http: bool) -> None:
 		assert args[3] == str(windows_base_path / "System32/config/SYSTEM")
 		assert args[4] == r"HKEY_LOCAL_MACHINE\SYSTEM"
 		assert args[5].endswith(".reg")
-		reg = Path(args[5]).read_text(encoding="utf-16")
+		# read_bytes to keep the line endings untranslated
+		reg = Path(args[5]).read_bytes().decode("utf-16")
+		assert reg.startswith("Windows Registry Editor Version 5.00\r\n\r\n")
 		assert "some_file.inf" not in reg
 		assert "other_file.inf" in reg
 		return subprocess.CompletedProcess(args=args, returncode=0, stdout="Mocked stdout", stderr="Mocked stderr")

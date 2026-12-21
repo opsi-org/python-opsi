@@ -147,7 +147,7 @@ def add_drivers_to_driver_store(
 
 	if registry:
 		logger.info("Adding to registry: %s", registry)
-		registry_content = rf"Windows Registry Editor Version 5.00\r\n\r\n{registry}"
+		registry_content = f"Windows Registry Editor Version 5.00\r\n\r\n{registry}"
 		with TempFile(content=registry_content, encoding="utf-16", extension="reg") as temp_file:
 			reg_system = windows_base_path / "System32/config/SYSTEM"
 			proc = subprocess.run(
