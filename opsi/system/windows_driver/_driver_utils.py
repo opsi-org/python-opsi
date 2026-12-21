@@ -101,7 +101,7 @@ def integrate_windows_drivers(
 		src_path = source / src.url.lstrip("/")
 		if depot:
 			driver_destination.mkdir()
-			depot.download(str(src_path), driver_destination, preserve_source_dir=False)
+			depot.download(src_path, driver_destination, preserve_source_dir=False)
 		else:
 			shutil.copytree(src_path, driver_destination)
 
@@ -118,19 +118,25 @@ def add_drivers_to_driver_store(
 	inf_files: list[Path], windows_base_path: Path, architecture: Architecture, driver_classes: list[str] | None = None
 ) -> None:
 	registry = ""
+	processed_driver_store_paths: set[Path] = set()
 	for file_path in inf_files:
 		logger.debug("Processing inf file: %s", file_path)
 		driver_path = file_path.parent
 		inf_file = INFFile(file_path)
 		inf_file.parse()
-		if driver_classes and inf_file.version and inf_file.version.Class not in driver_classes:
+		if driver_classes and inf_file.version and inf_file.version.Class.lower() not in {c.lower() for c in driver_classes}:
 			continue
-
-		logger.info("Adding driver to driver store: %s", inf_file.inf_name)
 
 		driver_store_path = (
 			windows_base_path / "System32/DriverStore/FileRepository" / inf_file.get_driver_database_dir_name(arch=architecture)
 		)
+		if driver_store_path in processed_driver_store_paths:
+			# The same driver can be selected by multiple sources
+			logger.info("Driver '%s' already added to driver store", inf_file.inf_name)
+			continue
+		processed_driver_store_paths.add(driver_store_path)
+
+		logger.info("Adding driver to driver store: %s", inf_file.inf_name)
 		logger.info("Copy driver '%s' into driver store '%s'", driver_path, driver_store_path)
 		shutil.copytree(driver_path, driver_store_path)
 

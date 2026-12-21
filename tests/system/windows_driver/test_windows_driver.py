@@ -146,6 +146,28 @@ def test_add_drivers_to_driver_store_copies_sys_and_ignores_registry_generation_
 	)
 
 
+def test_add_drivers_to_driver_store_skips_duplicates_and_matches_class_case_insensitive(tmp_path: Path) -> None:
+	driver_dir = tmp_path / "drivers" / "netkvm"
+	driver_dir.mkdir(parents=True, exist_ok=True)
+	shutil.copy("tests/data/inffile/netkvm.inf", driver_dir / "netkvm.inf")
+	other_dir = tmp_path / "drivers" / "other"
+	shutil.copytree(driver_dir, other_dir)
+
+	windows_base_path = tmp_path / "windows"
+	(windows_base_path / "System32/DriverStore/FileRepository").mkdir(parents=True, exist_ok=True)
+	(windows_base_path / "System32/drivers").mkdir(parents=True, exist_ok=True)
+
+	with patch("opsi.system.windows_driver._driver_utils.INFFile.get_driver_database_reg", side_effect=RuntimeError("boom")):
+		add_drivers_to_driver_store(
+			inf_files=[driver_dir / "netkvm.inf", other_dir / "netkvm.inf"],
+			windows_base_path=windows_base_path,
+			architecture=Architecture.X64,
+			driver_classes=["net"],
+		)
+
+	assert len(list((windows_base_path / "System32/DriverStore/FileRepository").iterdir())) == 1
+
+
 def test_add_drivers_to_driver_store_raises_on_reged_failure(tmp_path: Path) -> None:
 	driver_dir = tmp_path / "drivers" / "netkvm"
 	driver_dir.mkdir(parents=True, exist_ok=True)
