@@ -1195,7 +1195,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.39.6"
+version = "4.3.40.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },

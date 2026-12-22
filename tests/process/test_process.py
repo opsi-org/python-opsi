@@ -1083,7 +1083,8 @@ def test_process_ld_library_path(ld_library_path_orig: str, ld_library_path: str
 def test_path_cleanup() -> None:
 	path = ["/usr/local/sbin", "", "/usr/local/bin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "", "/bin"]
 	clean_path = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
-	cmd = ["sleep", "1"]
+	# Do not use /bin/sleep here: on macOS it is SIP protected and psutil cannot read its environment.
+	cmd = [sys.executable, "-c", "import time; time.sleep(1)"]
 	if os.name == "nt":
 		path = [
 			r"C:\Program Files (x86)\Python311-32\Scripts",
