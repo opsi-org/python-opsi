@@ -83,7 +83,7 @@ def test_create_partition_device_ready(
 			table._create_partition(requested)
 
 	expected_calls = [
-		call.command(["sfdisk", "-N", "1", "/dev/testdisk"], input=requested.sfdisk_command()),
+		call.command(["sfdisk", "-N", "1", "/dev/testdisk"], input=requested._sfdisk_command()),
 		call.read(),
 		call.command(["partprobe", "/dev/testdisk"]),
 		call.command(["udevadm", "settle", "--timeout=30"]),
@@ -244,10 +244,15 @@ def test_storage_device_info(tmp_path: Path) -> None:
 @pytest.mark.storage_utils
 def test_wipe_metadata(tmp_path: Path) -> None:
 	device_path = tmp_path / "dev"
-	device_path.write_bytes(b"x" * 2048)
+	mib = 1024**2
+	device_path.write_bytes(b"x" * (4 * mib))
 	device = StorageDevice(path=device_path)
 	device.wipe_metadata()
-	assert device_path.read_bytes() == (b"\0" * 1024) + (b"x" * 1024)
+	assert device_path.read_bytes() == (b"\0" * mib) + (b"x" * 2 * mib) + (b"\0" * mib)
+
+	device_path.write_bytes(b"x" * 2048)
+	device.wipe_metadata()
+	assert device_path.read_bytes() == b"\0" * 2048
 
 
 @pytest.mark.storage_utils
@@ -421,7 +426,7 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 	assert partition_table.get_partition(1).start == 1048576
 	assert partition_table.get_partition(4).size == 18874368
 
-	parts = partition_table.get_partitions()
+	parts = partition_table.partitions
 	assert len(parts) == 4
 	partition_table.delete_partition(3)
 	parts = partition_table.partitions
@@ -502,23 +507,23 @@ def _noop_get_info(self: StorageDevice) -> None:
 
 
 def test_get_block_devices_and_get_disks_filter_non_disk_entries(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(storage_module, "_run_command", lambda command: '{"blockdevices": [{"name": "/dev/sda", "type": "disk"}]}')
-	assert storage_module._get_block_devices() == [{"name": "/dev/sda", "type": "disk"}]
+	monkeypatch.setattr(storage_module, "_run_command", lambda command: '{"blockdevices": [{"name": "/dev/testdisk", "type": "disk"}]}')
+	assert storage_module._get_block_devices() == [{"name": "/dev/testdisk", "type": "disk"}]
 
 	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
 	monkeypatch.setattr(
 		storage_module,
 		"_get_block_devices",
 		lambda: [
-			{"name": "/dev/sda", "type": "disk"},
-			{"name": "/dev/sda1", "type": "part"},
+			{"name": "/dev/testdisk", "type": "disk"},
+			{"name": "/dev/testdisk1", "type": "part"},
 			{"name": "/dev/sdb", "type": "disk"},
 		],
 	)
 
 	disks = get_disks()
 
-	assert [disk.dev for disk in disks] == ["/dev/sda", "/dev/sdb"]
+	assert [disk.dev for disk in disks] == ["/dev/testdisk", "/dev/sdb"]
 
 
 def test_storage_device_populates_block_device_info_and_ignores_runtime_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -548,7 +553,7 @@ def test_storage_device_file_metadata_mounting_and_paths(tmp_path: Path, monkeyp
 
 	assert device.size == 2048
 	device.wipe_metadata()
-	assert device_path.read_bytes() == (b"\0" * 1024) + (b"x" * 1024)
+	assert device_path.read_bytes() == b"\0" * 2048
 
 	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
 	mounted_device = StorageDevice(path="/dev/test1")
@@ -638,7 +643,8 @@ def test_partition_offset_validation_and_base_helpers(tmp_path: Path, monkeypatc
 	partition = Partition(table, 1, type="dummy", path=tmp_path / "part.img")
 
 	assert str(partition) == "Partition(number=1, start=0, size=0)"
-	assert partition.sfdisk_command() == ""
+	with pytest.raises(NotImplementedError):
+		partition._sfdisk_command()
 	assert partition.parse_size("4KiB") == 4096
 	assert (partition.start_sector, partition.size_sectors) == (0, 0)
 
@@ -658,8 +664,8 @@ def test_mbr_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPat
 	with log_stream(LOG_WARNING, format="%(message)s") as stream:
 		partition = MBRPartition(table, 5, type="linux", start=1, size=2, path="/dev/test4p5", bootable=True)
 
-	assert "Logical MBR partitions not spported" in stream.getvalue()
-	assert partition.sfdisk_command() == "type=83,start=1,size=2,bootable\n"
+	assert "Logical MBR partitions not supported" in stream.getvalue()
+	assert partition._sfdisk_command() == "type=83,start=1,size=2,bootable\n"
 
 	boot_calls: list[list[str]] = []
 	boot_outputs = iter(
@@ -727,14 +733,14 @@ def test_gpt_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPat
 	partition = GPTPartition(table, 1, type="linux", start=1, size=2, name="data", uuid=partition_uuid)
 	assert partition.type == "0fc63daf-8483-4772-8e79-3d69d8477de4"
 	assert partition.uuid == str(partition_uuid)
-	assert partition.sfdisk_command() == (f'type=0fc63daf-8483-4772-8e79-3d69d8477de4,uuid={partition_uuid},name="data",start=1,size=2\n')
+	assert partition._sfdisk_command() == (f'type=0fc63daf-8483-4772-8e79-3d69d8477de4,uuid={partition_uuid},name="data",start=1,size=2\n')
 	attr_partition = GPTPartition(table, 3, type="linux", attrs="RequiredPartition LegacyBIOSBootable GUID:48,60")
 	assert attr_partition.attrs == "RequiredPartition,LegacyBIOSBootable,GUID:48,60"
-	assert attr_partition.sfdisk_command().endswith(',attrs="RequiredPartition,LegacyBIOSBootable,GUID:48,60"\n')
+	assert attr_partition._sfdisk_command().endswith(',attrs="RequiredPartition,LegacyBIOSBootable,GUID:48,60"\n')
 	with pytest.raises(ValueError, match="Invalid GPT attribute"):
 		GPTPartition(table, 3, type="linux", attrs="bad;attr")
 	assert GPTPartition(table, 2, type=None).type == "00000000-0000-0000-0000-000000000000"  # ty: ignore[invalid-argument-type]
-	assert partition._set_type(partition_uuid) == str(partition_uuid)
+	assert GPTPartition(table, 5, type=partition_uuid).type == str(partition_uuid)  # ty: ignore[invalid-argument-type]
 
 	with pytest.raises(ValueError, match="Invalid type"):
 		GPTPartition(table, 4, type="invalid")
@@ -886,7 +892,7 @@ def test_partition_table_sector_size_read_create_and_delete(monkeypatch: pytest.
 	assert table.id == "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 	assert table.sector_size == 4096
 	assert table.partitions == [partition]
-	assert table.get_partitions() == [partition]
+	assert table.partitions == [partition]
 
 	with pytest.raises(ValueError, match="Partition 2 does not exist"):
 		table.get_partition(2)
@@ -1003,6 +1009,7 @@ def test_resize_partition(tmp_path: Path) -> None:
 	partition = table.get_partition(1)
 
 	partition.resize(30000, resize_filesystem=False)
+	assert table.get_partition(1) is partition  # updated in place
 	assert partition.size == 30000 * 512
 	resized = table.get_partition(1)
 	assert (resized.start, resized.size) == (2048 * 512, 30000 * 512)
@@ -1098,3 +1105,73 @@ def test_resize_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
 	fs_type = "xfs"
 	with pytest.raises(NotImplementedError, match="not supported"):
 		device.resize_filesystem()
+
+
+def test_read_updates_existing_partition_objects_in_place(tmp_path: Path) -> None:
+	table = _create_gpt_image(tmp_path / "dev")
+	partition = table.get_partition(1)
+	_run_command(["sfdisk", "--part-label", str(tmp_path / "dev"), "1", "renamed"])
+
+	table.read()
+	assert table.get_partition(1) is partition
+	assert partition.name == "renamed"
+
+	table.delete_partition(2)
+	assert [p.number for p in table.partitions] == [1]
+
+
+def test_partition_default_path_and_next_number(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	sda = GPTPartitionTable(StorageDevice("/dev/testdisk"))
+	nvme = GPTPartitionTable(StorageDevice("/dev/testnvme0n1"))
+
+	assert GPTPartition(sda, 1, type="linux").path == Path("/dev/testdisk1")
+	assert GPTPartition(nvme, 2, type="linux").path == Path("/dev/testnvme0n1p2")
+
+	sda._partitions = {3: GPTPartition(sda, 3, type="linux"), 1: GPTPartition(sda, 1, type="linux")}
+	assert sda._next_partition_number() == 4
+
+
+def test_mbr_partition_type_must_be_a_complete_hex_value_or_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	table = MBRPartitionTable(StorageDevice("/dev/testdisk"))
+
+	assert MBRPartition(table, 1, type="ef").type == "ef"
+	assert MBRPartition(table, 1, type="uefi").type == "ef"
+	with pytest.raises(ValueError, match="Invalid type"):
+		MBRPartition(table, 1, type="efi")
+
+
+def test_table_write_boot_record_falls_back_to_mbr7(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	commands: list[list[str]] = []
+
+	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+		commands.append(command)
+		return "Unable to automaticly select boot record" if len(commands) == 1 else "ok"
+
+	monkeypatch.setattr(storage_module, "_run_command", run_command)
+	MBRPartitionTable(StorageDevice("/dev/testdisk")).write_boot_record()
+	assert commands == [["ms-sys", "-f", "-w", "/dev/testdisk"], ["ms-sys", "-f", "--mbr7", "/dev/testdisk"]]
+
+
+def test_partition_write_boot_record_selects_file_system_specific_record(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	table = MBRPartitionTable(StorageDevice("/dev/testdisk"))
+	partition = MBRPartition(table, 1, type="07")
+	commands: list[list[str]] = []
+
+	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+		commands.append(command)
+		return "Unable to automaticly select boot record, NTFS file system" if len(commands) == 1 else "ok"
+
+	monkeypatch.setattr(storage_module, "_run_command", run_command)
+	partition.write_boot_record()
+	assert commands == [["ms-sys", "-f", "-w", "/dev/testdisk1"], ["ms-sys", "-f", "--ntfs", "/dev/testdisk1"]]
+
+	def failing_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+		return "unable to write"
+
+	monkeypatch.setattr(storage_module, "_run_command", failing_run_command)
+	with pytest.raises(RuntimeError, match="Failed to write boot record"):
+		partition.write_boot_record("ntfs")

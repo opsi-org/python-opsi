@@ -10,6 +10,7 @@ from opsi.system.storage._storage import (
 	MBRPartitionTable,
 	Partition,
 	PartitionTable,
+	PartitionTableType,
 	StorageDevice,
 	get_disks,
 )
@@ -21,6 +22,7 @@ __all__ = [
 	"MBRPartitionTable",
 	"Partition",
 	"PartitionTable",
+	"PartitionTableType",
 	"StorageDevice",
 	"get_disks",
 ]
