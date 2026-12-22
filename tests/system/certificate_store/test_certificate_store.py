@@ -3,7 +3,6 @@
 # This code is owned by the uib GmbH, Mainz, Germany (uib.de). All rights reserved.
 # License: AGPL-3.0-only
 
-import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,16 +14,11 @@ from opsi.crypt.ssl import as_pem, create_ca, create_server_cert
 from opsi.logging import use_logging_config
 from opsi.process import ProcessError, run_command, run_script
 from opsi.system.certificate_store import install_ca, load_ca, load_cas, remove_ca
-from opsi.system.info import is_linux, is_macos, is_windows
+from opsi.system.info import is_linux, is_windows
 from opsi.testing.helper import http_test_server
 
-# Changing trust settings on macOS requires an interactive authorization, add-trusted-cert hangs on headless CI runners.
-skip_macos_ci = pytest.mark.skipif(
-	is_macos() and bool(os.environ.get("CI")), reason="Installing trusted certificates is not possible on headless macOS CI runners"
-)
 
-
-@skip_macos_ci
+@pytest.mark.interactive_auth
 @pytest.mark.admin_permissions
 def test_install_load_remove_ca() -> None:
 	with use_logging_config(stderr_level=8):
@@ -99,7 +93,7 @@ def test_install_load_remove_ca() -> None:
 			remove_ca(subject_name)
 
 
-@skip_macos_ci
+@pytest.mark.interactive_auth
 @pytest.mark.admin_permissions
 def test_curl(tmp_path: Path) -> None:
 	with use_logging_config(stderr_level=8):

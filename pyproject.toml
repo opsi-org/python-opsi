@@ -110,7 +110,8 @@ markers = [
 	"posix: mark test to run only on posix.",
 	"admin_permissions: mark test to run only if user has admin permissions.",
 	"not_in_docker: mark test to run only if not running in docker",
-	"storage_utils: mark test to run only if storage utilities are installed"
+	"storage_utils: mark test to run only if storage utilities are installed",
+	"interactive_auth: mark test that needs an interactive authorization (e.g. trusting certificates on macOS), deselect on headless runners"
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
