@@ -1804,3 +1804,44 @@ def test_disable_file_system_redirection_skips_revert_if_disable_fails(monkeypat
 
 	kernel32.Wow64DisableWow64FsRedirection.assert_called_once()
 	kernel32.Wow64RevertWow64FsRedirection.assert_not_called()
+
+
+PROGRESS_SCRIPT = (
+	"import sys\n"
+	"sys.stdout.buffer.write(b'copy 50%\\r')\n"
+	"sys.stdout.buffer.flush()\n"
+	"sys.stdin.readline()\n"
+	"sys.stdout.buffer.write(b'copy 100%\\rdone\\n')\n"
+)
+
+
+def test_process_carriage_return_is_newline_makes_progress_readable_while_running() -> None:
+	command = [sys.executable, "-u", "-c", PROGRESS_SCRIPT]
+
+	with Process(command=command, close_stdin=False, carriage_return_is_newline=True) as proc:
+		assert proc.read_stdout_text(timeout=10, truncate=False) == "copy 50%\r"
+		assert proc.is_running()
+		proc.write_text("go\n", close=True)
+
+	assert proc.get_stdout_text() == "copy 50%\rcopy 100%\rdone\n"
+
+
+def test_process_without_carriage_return_is_newline_waits_for_the_line_feed() -> None:
+	command = [sys.executable, "-u", "-c", PROGRESS_SCRIPT]
+
+	with Process(command=command, close_stdin=False) as proc:
+		assert proc.read_stdout_text(timeout=1, truncate=False) == ""
+		assert proc.is_running()
+		proc.write_text("go\n", close=True)
+
+	assert proc.get_stdout_text() == "copy 50%\rcopy 100%\rdone\n"
+
+
+@pytest.mark.parametrize("carriage_return_is_newline", [False, True])
+def test_process_output_is_the_same_with_and_without_carriage_return_is_newline(carriage_return_is_newline: bool) -> None:
+	script = "import sys\nsys.stdout.buffer.write(b'a\\rb\\nc\\r\\nd')\n"
+
+	with Process(command=[sys.executable, "-c", script], carriage_return_is_newline=carriage_return_is_newline) as proc:
+		pass
+
+	assert proc.get_stdout_text() == "a\rb\nc\r\nd"
