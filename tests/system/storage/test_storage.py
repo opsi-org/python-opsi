@@ -895,3 +895,119 @@ def test_convert_mbr_to_gpt_errors(tmp_path: Path) -> None:
 	with pytest.raises(ValueError, match="Cannot convert MBR partition type"):
 		mbr.convert_to_gpt()
 	assert isinstance(StorageDevice(path=device_path).read_partition_table(), MBRPartitionTable)
+
+
+def _create_gpt_image(path: Path) -> GPTPartitionTable:
+	path.write_bytes(bytearray(50 * 1024 * 1024))
+	_run_command(
+		["sfdisk", str(path)],
+		input=(
+			"label: gpt\nunit: sectors\n\n"
+			'start=2048, size=20480, type=L, name="data", uuid=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, attrs="LegacyBIOSBootable"\n'
+			"start=40960, size=10240, type=L\n"
+		),
+	)
+	table = StorageDevice(path=path).read_partition_table()
+	assert isinstance(table, GPTPartitionTable)
+	return table
+
+
+def test_resize_partition(tmp_path: Path) -> None:
+	table = _create_gpt_image(tmp_path / "dev")
+	partition = table.get_partition(1)
+
+	partition.resize(30000, resize_filesystem=False)
+	assert partition.size == 30000 * 512
+	resized = table.get_partition(1)
+	assert (resized.start, resized.size) == (2048 * 512, 30000 * 512)
+	assert (resized.name, resized.uuid, resized.attrs) == ("data", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "LegacyBIOSBootable")
+
+	assert table.resize_partition(1, "10MiB", resize_filesystem=False).size == 10 * 1024**2
+	assert table.resize_partition(1, resize_filesystem=False).size == (40960 - 2048) * 512  # up to the next partition
+	assert table.last_lba is not None
+	assert table.resize_partition(2, resize_filesystem=False).size == (table.last_lba - 40960 + 1) * 512  # up to the end of the disk
+
+	with pytest.raises(ValueError, match="exceeds the available space"):
+		table.resize_partition(1, 40000, resize_filesystem=False)
+	with pytest.raises(ValueError, match="Invalid size"):
+		table.resize_partition(1, 0, resize_filesystem=False)
+	with pytest.raises(ValueError, match="Partition 9 does not exist"):
+		table.resize_partition(9)
+
+
+@pytest.mark.parametrize(
+	("size", "expected_order"),
+	[(10000, ["filesystem", "sfdisk"]), (30000, ["sfdisk", "filesystem"])],
+	ids=["shrink", "grow"],
+)
+def test_resize_partition_filesystem_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, expected_order: list[str]) -> None:
+	table = _create_gpt_image(tmp_path / "dev")
+	order: list[str] = []
+	original_run_command = _run_command
+
+	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+		if command[:2] == ["sfdisk", "-N"]:
+			order.append("sfdisk")
+		return original_run_command(command, input, valid_returncodes)
+
+	def resize_filesystem(self: StorageDevice, size: int | None = None) -> None:
+		order.append("filesystem")
+
+	monkeypatch.setattr(storage_module, "_run_command", run_command)
+	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: "ext4")
+	monkeypatch.setattr(StorageDevice, "is_mounted", lambda self: False)
+	monkeypatch.setattr(StorageDevice, "resize_filesystem", resize_filesystem)
+
+	table.resize_partition(1, size)
+	assert order == expected_order
+	assert table.get_partition(1).size == size * 512
+
+
+@pytest.mark.parametrize(("fs_type", "mounted", "error"), [("xfs", False, NotImplementedError), ("ext4", True, RuntimeError)])
+def test_resize_partition_filesystem_not_resizable(
+	tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fs_type: str, mounted: bool, error: type[Exception]
+) -> None:
+	table = _create_gpt_image(tmp_path / "dev")
+	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: fs_type)
+	monkeypatch.setattr(StorageDevice, "is_mounted", lambda self: mounted)
+
+	with pytest.raises(error):
+		table.resize_partition(1, 10000)
+	assert table.get_partition(1).size == 20480 * 512  # unchanged
+
+
+def test_resize_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	device = StorageDevice("/dev/test8")
+	commands: list[tuple[list[str], str | None]] = []
+	fs_type = "ext4"
+
+	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+		commands.append((command, input))
+		if command[0] == "blkid":
+			return f"{fs_type}\n"
+		return ""
+
+	monkeypatch.setattr(storage_module, "_run_command", run_command)
+
+	device.resize_filesystem(1024**2)
+	device.resize_filesystem()
+	assert [c for c in commands if c[0][0] in ("e2fsck", "resize2fs")] == [
+		(["e2fsck", "-f", "-p", "/dev/test8"], None),
+		(["resize2fs", "/dev/test8", "2048s"], None),
+		(["e2fsck", "-f", "-p", "/dev/test8"], None),
+		(["resize2fs", "/dev/test8"], None),
+	]
+
+	commands.clear()
+	fs_type = "ntfs"
+	device.resize_filesystem(1024**2)
+	device.resize_filesystem()
+	assert [c for c in commands if c[0][0] == "ntfsresize"] == [
+		(["ntfsresize", "--no-progress-bar", "--size", "1048576", "/dev/test8"], "y\n"),
+		(["ntfsresize", "--no-progress-bar", "/dev/test8"], "y\n"),
+	]
+
+	fs_type = "xfs"
+	with pytest.raises(NotImplementedError, match="not supported"):
+		device.resize_filesystem()
