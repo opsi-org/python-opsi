@@ -363,13 +363,16 @@ def test_is_mounted_checks_mounts_of_device(fake_commands: CommandRecorder, outp
 	assert StorageDevice("/dev/testdisk1", load_info=False).is_mounted() is expected
 
 
+NTFS_CHECK = ["ntfsresize", "--info", "--force", "--no-progress-bar", "{dev}"]
+
+
 @pytest.mark.parametrize(
 	("file_system", "size", "expected"),
 	[
 		("ext4", "1MiB", [["e2fsck", "-f", "-p", "{dev}"], ["resize2fs", "{dev}", "2048s"]]),
 		("ext3", None, [["e2fsck", "-f", "-p", "{dev}"], ["resize2fs", "{dev}"]]),
-		("ntfs", 2048, [["ntfsresize", "--no-progress-bar", "--size", "1048576", "{dev}"]]),
-		("ntfs", None, [["ntfsresize", "--no-progress-bar", "{dev}"]]),
+		("ntfs", 2048, [NTFS_CHECK, ["ntfsresize", "--no-progress-bar", "--size", "1048576", "{dev}"], NTFS_CHECK]),
+		("ntfs", None, [NTFS_CHECK, ["ntfsresize", "--no-progress-bar", "{dev}"], NTFS_CHECK]),
 	],
 )
 def test_resize_filesystem_runs_commands_of_file_system(
@@ -389,7 +392,61 @@ def test_resize_filesystem_confirms_ntfsresize(fake_commands: CommandRecorder) -
 
 	StorageDevice("/dev/testdisk1", load_info=False).resize_filesystem()
 
-	assert fake_commands.inputs("ntfsresize") == ["y\n"]
+	assert [input for command, input in fake_commands.calls if command[0] == "ntfsresize" and input] == ["y\n"]
+
+
+def test_resize_filesystem_does_not_clear_ntfs_check_flag_by_default(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["blkid"] = "ntfs"
+
+	disk_file.resize_filesystem()
+
+	assert "ntfsfix" not in [c[0] for c in fake_commands.commands]
+
+
+def test_resize_filesystem_clears_ntfs_check_flag_after_each_passed_check(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["blkid"] = "ntfs"
+
+	disk_file.resize_filesystem(clear_ntfs_check_flag=True)
+
+	assert [c[0] if c[0] != "ntfsresize" else " ".join(c[:2]) for c in fake_commands.commands if c[0] in ("ntfsresize", "ntfsfix")] == [
+		"ntfsresize --info",
+		"ntfsfix",
+		"ntfsresize --no-progress-bar",
+		"ntfsresize --info",
+		"ntfsfix",
+	]
+	assert [c for c in fake_commands.commands if c[0] == "ntfsfix"] == [["ntfsfix", "--clear-dirty", disk_file.dev]] * 2
+
+
+def test_resize_filesystem_does_not_resize_inconsistent_ntfs(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["blkid"] = "ntfs"
+	fake_commands.failures["ntfsresize --info"] = "NTFS is inconsistent"
+
+	with pytest.raises(RuntimeError, match="is inconsistent, it has to be repaired with chkdsk on Windows"):
+		disk_file.resize_filesystem(clear_ntfs_check_flag=True)
+
+	assert [c[0] for c in fake_commands.commands if c[0] in ("ntfsfix", "ntfsresize")] == ["ntfsresize"]
+	assert fake_commands.names[-1] == "ntfsresize --info"
+
+
+def test_resize_filesystem_does_not_clear_ntfs_check_flag_if_check_after_resize_fails(
+	disk_file: StorageDevice, fake_commands: CommandRecorder
+) -> None:
+	fake_commands.outputs["blkid"] = "ntfs"
+	fake_commands.failures["ntfsresize --info"] = [None, "NTFS is inconsistent"]
+
+	with pytest.raises(RuntimeError, match="is inconsistent"):
+		disk_file.resize_filesystem(clear_ntfs_check_flag=True)
+
+	assert [c for c in fake_commands.commands if c[0] == "ntfsfix"] == [["ntfsfix", "--clear-dirty", disk_file.dev]]
+
+
+def test_resize_filesystem_ignores_ntfs_check_flag_for_ext_file_systems(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["blkid"] = "ext4"
+
+	disk_file.resize_filesystem(clear_ntfs_check_flag=True)
+
+	assert [c[0] for c in fake_commands.commands if c[0] in ("ntfsresize", "ntfsfix")] == []
 
 
 @pytest.mark.parametrize(
@@ -1114,6 +1171,52 @@ def test_resize_partition_shrinks_ntfs_filesystem(loop_device: Callable[[int], S
 
 	assert partition.size == 30 * MIB
 	assert 29 * MIB < ntfs_filesystem_size(partition.dev) <= partition.size
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_cannot_resize_ntfs_again_before_it_was_checked(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(100).create_partition_table("GPT")
+	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="30MiB")
+	partition.create_filesystem("ntfs")
+	partition.resize("50MiB")
+
+	with pytest.raises(RuntimeError, match="scheduled for check"):
+		partition.resize("40MiB")
+
+	assert partition.size == 50 * MIB
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_can_clear_ntfs_check_flag_to_resize_again(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(100).create_partition_table("GPT")
+	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="30MiB")
+	partition.create_filesystem("ntfs")
+
+	partition.resize("60MiB", clear_ntfs_check_flag=True)
+	partition.resize("40MiB", clear_ntfs_check_flag=True)
+	partition.resize("50MiB", clear_ntfs_check_flag=True)
+
+	assert partition.size == 50 * MIB
+	assert 49 * MIB < ntfs_filesystem_size(partition.dev) <= partition.size
+	run(["ntfsresize", "--info", "--no-progress-bar", partition.dev])  # fails if the check flag is set
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_keeps_partition_if_ntfs_is_inconsistent(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(100).create_partition_table("GPT")
+	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="30MiB")
+	partition.create_filesystem("ntfs")
+	with open(partition.dev, "rb+") as device:
+		boot_sector = device.read(512)
+		bytes_per_cluster = int.from_bytes(boot_sector[11:13], "little") * boot_sector[13]
+		mft_cluster = int.from_bytes(boot_sector[0x30:0x38], "little")
+		device.seek(mft_cluster * bytes_per_cluster + 6 * 1024)  # record of $Bitmap
+		device.write(b"BAAD")
+
+	with pytest.raises(RuntimeError, match="is inconsistent"):
+		partition.resize("50MiB", clear_ntfs_check_flag=True)
+
+	assert partition.size == 30 * MIB
 
 
 @pytest.mark.storage_utils

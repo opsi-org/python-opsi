@@ -644,14 +644,42 @@ class StorageDevice:
 			raise RuntimeError(f"Cannot resize file system, '{self.dev}' is mounted")
 		return type
 
-	def resize_filesystem(self, size: str | int | None = None) -> None:
+	def _check_ntfs(self) -> None:
+		"""
+		Check the consistency of the NTFS file system without changing it.
+
+		Raises
+		------
+		RuntimeError : If the file system is inconsistent. It has to be repaired with chkdsk on Windows.
+		"""
+		logger.info("Checking NTFS file system on '%s'", self.dev)
+		try:
+			# The option --force makes ntfsresize ignore the flag that requests a check, which it sets itself after a resize
+			_run_command(["ntfsresize", "--info", "--force", "--no-progress-bar", self.dev])
+		except RuntimeError as err:
+			raise RuntimeError(
+				f"NTFS file system on '{self.dev}' is inconsistent, it has to be repaired with chkdsk on Windows: {err}"
+			) from err
+
+	def _clear_ntfs_check_flag(self) -> None:
+		"""Clear the flag that requests a check of the NTFS file system at the next Windows boot."""
+		logger.warning("Clearing the check flag of the NTFS file system on '%s'", self.dev)
+		_run_command(["ntfsfix", "--clear-dirty", self.dev])
+
+	def resize_filesystem(self, size: str | int | None = None, *, clear_ntfs_check_flag: bool = False) -> None:
 		"""
 		Resize the file system on the device without data loss.
 
-		The file system is checked before it is resized.
 		Supported are unmounted ext2, ext3, ext4 and NTFS file systems.
-		ntfsresize schedules a consistency check for the next Windows boot, so an NTFS file system
-		cannot be resized again before it has been checked.
+		An ext file system is checked with e2fsck before it is resized.
+		The consistency of an NTFS file system is checked read-only before and after the resize.
+		If it is inconsistent, the file system is not resized, or the error is raised after the resize.
+
+		ntfsresize flags an NTFS file system, so that Windows checks it with chkdsk at the next boot,
+		and refuses to resize a flagged file system. Therefore an NTFS file system cannot be resized again
+		before Windows has checked it. With clear_ntfs_check_flag the flag is cleared with ntfsfix,
+		but only after a consistency check has passed, so the file system can be resized again.
+		Windows then does not run chkdsk at the next boot.
 
 		Parameters
 		----------
@@ -659,10 +687,15 @@ class StorageDevice:
 			The new size of the file system, see parse_size for the accepted formats.
 			If not given, the file system is grown to fill the device.
 
+		clear_ntfs_check_flag : bool, default: False
+			Whether to clear the flag that requests a check of an NTFS file system, before and after the resize.
+			It has no effect on other file systems.
+
 		Raises
 		------
 		NotImplementedError : If there is no supported file system on the device.
-		RuntimeError : If the device is mounted or a command fails, for example because the new size is too small.
+		RuntimeError : If the device is mounted, an NTFS file system is inconsistent or a command fails,
+			for example because the new size is too small or because an NTFS file system is flagged for a check.
 		ValueError : If the size is invalid.
 		"""
 		size_bytes = self.parse_size(size)
@@ -677,11 +710,16 @@ class StorageDevice:
 			_run_command(["e2fsck", "-f", "-p", self.dev], valid_returncodes=[0, 1])
 			# Unit "s" is always 512 byte sectors
 			_run_command(["resize2fs", self.dev] + ([f"{size_bytes // 512}s"] if size_bytes else []))
-		else:
-			# ntfsresize asks for confirmation, but refuses to resize an inconsistent file system
-			_run_command(
-				["ntfsresize", "--no-progress-bar"] + (["--size", str(size_bytes)] if size_bytes else []) + [self.dev], input="y\n"
-			)
+			return
+
+		self._check_ntfs()
+		if clear_ntfs_check_flag:
+			self._clear_ntfs_check_flag()
+		# ntfsresize asks for confirmation, but refuses to resize a flagged file system
+		_run_command(["ntfsresize", "--no-progress-bar"] + (["--size", str(size_bytes)] if size_bytes else []) + [self.dev], input="y\n")
+		self._check_ntfs()
+		if clear_ntfs_check_flag:
+			self._clear_ntfs_check_flag()
 
 	def create_filesystem(self, type: str, label: str | None = None) -> None:
 		"""
@@ -815,7 +853,7 @@ class Partition(StorageDevice):
 
 	__repr__ = __str__
 
-	def resize(self, size: str | int | None = None, *, resize_filesystem: bool = True) -> None:
+	def resize(self, size: str | int | None = None, *, resize_filesystem: bool = True, clear_ntfs_check_flag: bool = False) -> None:
 		"""
 		Resize the partition and its file system, see PartitionTable.resize_partition.
 
@@ -829,8 +867,13 @@ class Partition(StorageDevice):
 
 		resize_filesystem : bool, default: True
 			Whether to resize the file system together with the partition.
+
+		clear_ntfs_check_flag : bool, default: False
+			Whether to clear the flag that requests a check of an NTFS file system, see StorageDevice.resize_filesystem.
 		"""
-		self.partition_table.resize_partition(self.number, size, resize_filesystem=resize_filesystem)
+		self.partition_table.resize_partition(
+			self.number, size, resize_filesystem=resize_filesystem, clear_ntfs_check_flag=clear_ntfs_check_flag
+		)
 
 	def _update_from(self, other: Partition) -> None:
 		"""Take over the state of another object that represents the same partition, used when the partition table is read again."""
@@ -1318,7 +1361,9 @@ class PartitionTable[TPartition: "Partition"]:
 		"""A partition with the properties of the given partition and a new size, the start is kept."""
 		raise NotImplementedError
 
-	def resize_partition(self, number: int, size: str | int | None = None, *, resize_filesystem: bool = True) -> TPartition:
+	def resize_partition(
+		self, number: int, size: str | int | None = None, *, resize_filesystem: bool = True, clear_ntfs_check_flag: bool = False
+	) -> TPartition:
 		"""
 		Resize a partition. The start of the partition is kept.
 
@@ -1341,6 +1386,10 @@ class PartitionTable[TPartition: "Partition"]:
 			If False, only the partition is resized, which destroys data when shrinking a partition that contains a file system.
 			A partition without a recognized file system is always resized without it.
 
+		clear_ntfs_check_flag : bool, default: False
+			Whether to clear the flag that requests a check of an NTFS file system, see StorageDevice.resize_filesystem.
+			Without it, an NTFS file system cannot be resized again before Windows has checked it.
+
 		Returns
 		-------
 		TPartition : The resized partition.
@@ -1350,7 +1399,8 @@ class PartitionTable[TPartition: "Partition"]:
 		ValueError : If the partition does not exist or the size is invalid or exceeds the available space.
 		NotImplementedError : If the partition or the file system on the partition cannot be resized.
 			Extended and logical MBR partitions are not supported.
-		RuntimeError : If the partition is mounted, or a command fails, for example because the file system is too full to shrink.
+		RuntimeError : If the partition is mounted, an NTFS file system is inconsistent or flagged for a check, or a command fails,
+			for example because the file system is too full to shrink.
 		"""
 		self.read()
 		partition = self.get_partition(number)
@@ -1372,18 +1422,22 @@ class PartitionTable[TPartition: "Partition"]:
 			logger.info("%s already has a size of %d sectors", partition, new_size)
 			return partition
 
-		filesystem = resize_filesystem and partition._get_resizable_filesystem_type(allow_none=True) is not None
+		filesystem_type = partition._get_resizable_filesystem_type(allow_none=True) if resize_filesystem else None
+		filesystem = filesystem_type is not None
+		if filesystem_type == "ntfs":
+			# Do not change the partition if the file system cannot be resized afterwards
+			partition._check_ntfs()
 
 		logger.info("Resizing %s from %d to %d sectors", partition, current_size, new_size)
 		if filesystem and new_size < current_size:
-			partition.resize_filesystem(new_size)
+			partition.resize_filesystem(new_size, clear_ntfs_check_flag=clear_ntfs_check_flag)
 
 		_run_command(["sfdisk", "-N", str(number), self.device.dev], input=self._resized_partition(partition, new_size)._sfdisk_command())
 		self.read()
 		self._refresh_kernel_partitions()
 
 		if filesystem and new_size > current_size:
-			self.get_partition(number).resize_filesystem()
+			self.get_partition(number).resize_filesystem(clear_ntfs_check_flag=clear_ntfs_check_flag)
 		return self.get_partition(number)
 
 	def _create_partition(self, partition: TPartition) -> TPartition:

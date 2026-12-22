@@ -71,8 +71,9 @@ class CommandRecorder:
 		Output by command name or by the command name followed by the first argument, for example "sfdisk -J".
 		A list is consumed from the front, the last item is repeated.
 
-	failures : dict[str, str]
-		Commands that fail with a RuntimeError, keyed like outputs.
+	failures : dict[str, str | list[str | None]]
+		Commands that fail with a RuntimeError, keyed like outputs. The value is the error message.
+		A list is consumed like the one of outputs, None lets the command succeed.
 
 	passthrough : set[str]
 		Names of the commands that are run for real.
@@ -82,7 +83,7 @@ class CommandRecorder:
 		self.original = original
 		self.calls: list[tuple[list[str], str | None]] = []
 		self.outputs: dict[str, str | list[str]] = {}
-		self.failures: dict[str, str] = {}
+		self.failures: dict[str, str | list[str | None]] = {}
 		self.passthrough: set[str] = set()
 
 	@property
@@ -108,13 +109,19 @@ class CommandRecorder:
 		self.calls.append((command, input))
 		if command[0] in self.passthrough:
 			return self.original(command, input, valid_returncodes)
-		key, message = self._lookup(self.failures, command)
-		if key:
+		_, message = self._lookup(self.failures, command)
+		message = self._next(message)
+		if message:
 			raise RuntimeError(f"Command {command} failed: {message}")
-		key, output = self._lookup(self.outputs, command)
-		if isinstance(output, list):
-			return output.pop(0) if len(output) > 1 else output[0]
-		return output or ""
+		_, output = self._lookup(self.outputs, command)
+		return self._next(output) or ""
+
+	@staticmethod
+	def _next(value: str | list[str | None] | None) -> str | None:
+		"""The next value of a list, the last one is repeated."""
+		if isinstance(value, list):
+			return value.pop(0) if len(value) > 1 else value[0]
+		return value
 
 
 @pytest.fixture
