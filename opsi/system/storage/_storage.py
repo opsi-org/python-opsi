@@ -12,10 +12,11 @@ import json
 import os
 import re
 import struct
+from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from random import randrange
 from subprocess import run
-from typing import Literal, TypeVar, cast, overload
+from typing import Literal, cast, overload
 from uuid import UUID, uuid4
 
 from opsi.logging import get_logger
@@ -25,6 +26,8 @@ logger = get_logger("opsi.system.storage")
 
 
 class PartitionTableType(MappedStrEnum):
+	"""Type of a partition table."""
+
 	GPT = "GPT"
 	MBR = "MBR"
 
@@ -67,6 +70,7 @@ MBR_TO_GPT_TYPES = {
 
 
 def _normalize_mbr_type(type: str) -> str:
+	"""Two digit lowercase hex representation of an MBR partition type, for example "7" becomes "07"."""
 	return f"{int(type, 16):02x}"
 
 
@@ -79,6 +83,7 @@ def _is_extended_mbr_type(type: str) -> bool:
 
 
 def _mbr_type_to_gpt_type(type: str) -> str:
+	"""Alias of the GPT partition type that corresponds to an MBR partition type."""
 	alias = MBR_TO_GPT_TYPES.get(_normalize_mbr_type(type))
 	if not alias:
 		raise ValueError(f"Cannot convert MBR partition type {type!r} to GPT partition type")
@@ -88,8 +93,123 @@ def _mbr_type_to_gpt_type(type: str) -> str:
 # ioctl constants from linux/fs.h
 BLKSSZGET = 0x1268
 
+_MIB = 1024**2
+_SIZE_EXPONENTS = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8}
+_SIZE_RE = re.compile(r"(?P<number>\d+(?:\.\d+)?)\s*(?:(?P<prefix>[KMGTPEZY])(?:(?P<binary>i)?B)?|(?P<byte>B))?", re.IGNORECASE)
+_PERCENT_RE = re.compile(r"(?P<number>\d+(?:\.\d+)?)\s*%")
+
+
+def _parse_size(value: str | int | None, *, sector_size: int, disk_size: int | None) -> int:
+	"""
+	Convert a size or an offset to bytes.
+
+	See StorageDevice.parse_size for the accepted formats.
+
+	Parameters
+	----------
+	value : str | int, optional
+		The value to convert.
+
+	sector_size : int
+		Size of a sector in bytes.
+
+	disk_size : int, optional
+		Size of the disk in bytes, the base of percentage values.
+
+	Returns
+	-------
+	int : The value in bytes, 0 if the value is not given (None, "" or "-").
+
+	Raises
+	------
+	ValueError : If the value is invalid, zero, too small or not a multiple of the sector size.
+	"""
+	if value is None:
+		return 0
+
+	def invalid(reason: str) -> ValueError:
+		"""Error for an invalid value."""
+		return ValueError(f"Invalid size or offset {value!r}: {reason}")
+
+	def round_down_to_mib(size: Decimal) -> int:
+		"""Round a size in bytes down to whole MiB."""
+		# Decimal units and percentages are rounded down to whole MiB to keep partitions aligned
+		rounded = int(size // _MIB) * _MIB
+		if rounded < 1:
+			raise invalid("smaller than 1 MiB after conversion")
+		return rounded
+
+	if isinstance(value, int):
+		sectors = value
+	else:
+		text = value.strip()
+		if text in ("", "-"):
+			return 0
+
+		if percent := _PERCENT_RE.fullmatch(text):
+			number = Decimal(percent["number"])
+			if number > 100:
+				raise invalid("percentage greater than 100")
+			if not disk_size:
+				raise invalid("percentage needs a known size of the device")
+			return round_down_to_mib(disk_size * number / 100)
+
+		match = _SIZE_RE.fullmatch(text)
+		if not match:
+			raise invalid("expected a number of sectors, a size like 10M, 10MB, 10MiB, 512B or a percentage")
+
+		number = Decimal(match["number"])
+		if match["prefix"]:
+			exponent = _SIZE_EXPONENTS[match["prefix"].upper()]
+			if not match["binary"]:
+				# K, KB, M, MB, ... are powers of 1000
+				return round_down_to_mib(number * 1000**exponent)
+			size = number * 1024**exponent
+		elif match["byte"]:
+			size = number
+		else:
+			if number != number.to_integral_value():
+				raise invalid("a number of sectors must be an integer")
+			sectors = int(number)
+			size = None
+
+		if size is not None:
+			if size != size.to_integral_value():
+				raise invalid("not a whole number of bytes")
+			if size < 1:
+				raise invalid("must be greater than zero")
+			if size % sector_size:
+				raise invalid(f"not a multiple of the sector size of {sector_size} bytes")
+			return int(size)
+
+	if sectors < 1:
+		raise invalid("must be greater than zero")
+	return sectors * sector_size
+
 
 def _run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
+	"""
+	Run a command and return its output.
+
+	Parameters
+	----------
+	command : list[str]
+		The command and its arguments.
+
+	input : str, optional
+		Text for the standard input of the command.
+
+	valid_returncodes : list[int], default: [0]
+		Return codes that are not treated as an error.
+
+	Returns
+	-------
+	str : Standard error followed by standard output of the command.
+
+	Raises
+	------
+	RuntimeError : If the command exits with a return code that is not valid.
+	"""
 	logger.info("Running command %r with input %r", command, input)
 	env = os.environ.copy()
 	lp_orig = env.get("LD_LIBRARY_PATH_ORIG")
@@ -110,17 +230,55 @@ def _run_command(command: list[str], input: str | None = None, valid_returncodes
 
 
 def _get_block_devices() -> list[dict]:
+	"""Block devices as reported by lsblk."""
 	out = _run_command(["lsblk", "--json", "--paths", "--bytes", "--output-all"])
 	data = json.loads(out)
 	return data.get("blockdevices", [])
 
 
 def get_disks() -> list[StorageDevice]:
+	"""
+	Get the disks of the system.
+
+	Returns
+	-------
+	list[StorageDevice] : All block devices of type disk.
+	"""
 	return [StorageDevice(path=dev["name"]) for dev in _get_block_devices() if dev.get("type") == "disk"]
 
 
 class StorageDevice:
-	"""A disk or partition"""
+	"""
+	A disk, a disk image file or a partition.
+
+	Parameters
+	----------
+	path : Path | str
+		Path of the block device or of the image file.
+
+	Attributes
+	----------
+	path : Path
+		Path of the block device or of the image file.
+
+	size : int
+		Size of the device in bytes, 0 if unknown.
+
+	model : str | None
+		Model of the device.
+
+	serial : str | None
+		Serial number of the device.
+
+	partition_table : PartitionTable | None
+		The partition table of the device, None if there is none or it has not been read.
+
+	windows_drive : PureWindowsPath | None
+		The drive that Windows assigns to the device, for example "c:/".
+
+	mount_point : Path | None
+		Directory the device is or will be mounted to.
+	"""
 
 	def __init__(self, path: str | Path) -> None:
 		self.path = path if isinstance(path, Path) else Path(path)
@@ -142,9 +300,11 @@ class StorageDevice:
 
 	@property
 	def dev(self) -> str:
+		"""Path of the device as string."""
 		return str(self.path)
 
 	def _get_info(self) -> None:
+		"""Read size, model and serial of the device and its partition table."""
 		if self.path.is_file():
 			self.size = self.path.stat().st_size
 		else:
@@ -159,12 +319,40 @@ class StorageDevice:
 			pass
 
 	def set_windows_drive(self, windows_drive: str) -> None:
+		"""
+		Set the Windows drive of the device.
+
+		Parameters
+		----------
+		windows_drive : str
+			Drive letter, optionally followed by a colon, for example "c" or "C:".
+		"""
 		self.windows_drive = PureWindowsPath(f"{windows_drive[0].lower()}:/")
 
 	def set_mount_point(self, mount_point: Path | str) -> None:
+		"""
+		Set the directory the device is mounted to, without mounting it.
+
+		Parameters
+		----------
+		mount_point : Path | str
+			The mount point.
+		"""
 		self.mount_point = Path(mount_point) if not isinstance(mount_point, Path) else mount_point
 
 	def mount(self, mount_point: Path | str | None = None) -> None:
+		"""
+		Mount the device and create the mount point if it does not exist.
+
+		Parameters
+		----------
+		mount_point : Path | str, optional
+			The mount point. If not given, the mount point set before is used.
+
+		Raises
+		------
+		RuntimeError : If no mount point is defined or mounting fails.
+		"""
 		if mount_point:
 			self.set_mount_point(mount_point)
 		if not self.mount_point:
@@ -174,12 +362,35 @@ class StorageDevice:
 		_run_command(["mount", self.dev, str(self.mount_point)])
 
 	def umount(self) -> None:
+		"""
+		Unmount the device from its mount point.
+
+		Raises
+		------
+		RuntimeError : If no mount point is set or unmounting fails.
+		"""
 		if not self.mount_point:
 			raise RuntimeError("Not mounted")
 		logger.info("Umounting '%s'", self.mount_point)
 		_run_command(["umount", str(self.mount_point)])
 
 	def abs_path(self, path: Path | str | None) -> Path:
+		"""
+		Get the path of a file on the mounted device.
+
+		Parameters
+		----------
+		path : Path | str, optional
+			Path relative to the root of the device. An absolute path is treated as relative to the root.
+
+		Returns
+		-------
+		Path : The path below the mount point, the mount point itself if no path is given.
+
+		Raises
+		------
+		ValueError : If the mount point is not set.
+		"""
 		if not self.mount_point:
 			raise ValueError("mount_point not set")
 		if not path:
@@ -188,6 +399,22 @@ class StorageDevice:
 		return self.mount_point / (path.relative_to("/") if path.is_absolute() else path)
 
 	def win_path(self, path: Path | str | None) -> PureWindowsPath:
+		"""
+		Get the Windows path of a file on the mounted device.
+
+		Parameters
+		----------
+		path : Path | str, optional
+			Path relative to the root of the device or below the mount point.
+
+		Returns
+		-------
+		PureWindowsPath : The path below the Windows drive, the drive itself if no path is given.
+
+		Raises
+		------
+		ValueError : If the Windows drive or the mount point is not set.
+		"""
 		if not self.windows_drive:
 			raise ValueError("windows_drive not set")
 		if not self.mount_point:
@@ -202,7 +429,7 @@ class StorageDevice:
 		return self.windows_drive / PureWindowsPath(path)
 
 	def wipe_metadata(self) -> None:
-		"""Wipe meta-data like file system info, LVM, etc"""
+		"""Wipe meta-data like file system info, LVM, etc by overwriting the first 1024 bytes of the device."""
 		with open(self.path, "rb+") as dev:
 			dev.write(bytearray(1024))
 
@@ -222,6 +449,22 @@ class StorageDevice:
 	def create_partition_table(
 		self, type: PartitionTableType | str = PartitionTableType.GPT, id: str | int | UUID | None = None
 	) -> GPTPartitionTable | MBRPartitionTable:
+		"""
+		Create a new, empty partition table on the device. Existing partitions are lost.
+
+		Parameters
+		----------
+		type : PartitionTableType | str, default: PartitionTableType.GPT
+			The type of the partition table, "GPT" or "MBR".
+
+		id : str | int | UUID, optional
+			The identifier of the partition table, generated if not given.
+			A UUID for GPT, a 32 bit number or hex string for MBR.
+
+		Returns
+		-------
+		GPTPartitionTable | MBRPartitionTable : The created partition table.
+		"""
 		type = PartitionTableType(type)
 		if type == PartitionTableType.MBR:
 			self.partition_table = MBRPartitionTable(self, cast(str | int | None, id))
@@ -232,39 +475,160 @@ class StorageDevice:
 		return self.partition_table
 
 	def read_partition_table(self) -> PartitionTable:
+		"""
+		Read the partition table of the device.
+
+		Returns
+		-------
+		PartitionTable : The partition table, also available as attribute partition_table.
+
+		Raises
+		------
+		RuntimeError : If the device has no partition table.
+		NotImplementedError : If the type of the partition table is not supported.
+		"""
 		self.partition_table = PartitionTable.from_device(self)
 		return self.partition_table
 
+	def _ioctl_read(self, code: int) -> int:
+		"""Read an unsigned integer from the device with an ioctl request."""
+		buf = bytearray(struct.calcsize("I"))
+		with open(self.dev, "rb") as f:
+			fcntl.ioctl(f.fileno(), code, buf)
+		return int(struct.unpack("I", buf)[0])
+
+	def get_sector_size(self) -> int:
+		"""
+		Get the logical sector size of the device.
+
+		Returns
+		-------
+		int : The sector size in bytes, 512 if the device is not a block device.
+		"""
+		try:
+			return self._ioctl_read(BLKSSZGET)
+		except OSError as err:
+			logger.warning("Failed to get sector size using ioctl, defaulting to 512: %s", err)
+			if err.errno != errno.ENOTTY:  # not a block device
+				raise
+		return 512
+
+	def parse_size(self, value: str | int | None) -> int:
+		"""
+		Convert a size or an offset to bytes.
+
+		All methods that take a size or an offset accept the same formats:
+
+		- An integer or a string of digits is a number of sectors.
+		- A number with a binary unit (KiB, MiB, GiB, TiB, PiB, EiB, ZiB, YiB) or with B for bytes is exact.
+		  The result must be a multiple of the sector size.
+		- A number with a decimal unit (K, KB, M, MB, G, GB, ... powers of 1000) or a percentage of the size of the disk
+		  is rounded down to whole MiB, so that partitions stay aligned.
+		- The number may contain decimals, the unit is not case sensitive and may be separated by spaces, for example "1.5 GB".
+		- None, an empty string and "-" mean that the value is not given. The result is 0.
+
+		Parameters
+		----------
+		value : str | int, optional
+			The value to convert.
+
+		Returns
+		-------
+		int : The value in bytes, 0 if the value is not given.
+
+		Raises
+		------
+		ValueError : If the value is invalid, zero, smaller than 1 MiB after rounding
+			or not a multiple of the sector size, or if a percentage is used and the size of the disk is unknown.
+
+		Examples
+		--------
+		::
+
+			device.parse_size("10MiB")  # 10485760
+			device.parse_size("10MB")  # 9437184 (9 MiB)
+			device.parse_size(2048)  # 1048576 with a sector size of 512
+		"""
+		if value is None:
+			return 0
+		return _parse_size(value, sector_size=self.get_sector_size(), disk_size=self.size)
+
 	def get_filesystem_type(self) -> str | None:
-		"""Type of the file system on the device, None if there is no recognized file system."""
+		"""
+		Get the type of the file system on the device.
+
+		Returns
+		-------
+		str | None : The type in lowercase, for example "ext4" or "ntfs". None if no file system is recognized.
+		"""
 		out = _run_command(["blkid", "--probe", "--output", "value", "--match-tag", "TYPE", self.dev], valid_returncodes=[0, 2]).strip()
 		return out.lower() or None
 
 	def is_mounted(self) -> bool:
+		"""
+		Check if the device is mounted.
+
+		Returns
+		-------
+		bool : True if the device is the source of a mount.
+		"""
 		return bool(_run_command(["findmnt", "--noheadings", "--source", self.dev], valid_returncodes=[0, 1]).strip())
 
-	def resize_filesystem(self, size: int | None = None) -> None:
+	def resize_filesystem(self, size: str | int | None = None) -> None:
 		"""
-		Resize the file system on the (unmounted) device without data loss.
-		If size (in bytes) is not given, the file system is grown to fill the device.
+		Resize the file system on the device without data loss.
+
+		The file system is checked before it is resized.
+		Supported are unmounted ext2, ext3, ext4 and NTFS file systems.
+
+		Parameters
+		----------
+		size : str | int, optional
+			The new size of the file system, see parse_size for the accepted formats.
+			If not given, the file system is grown to fill the device.
+
+		Raises
+		------
+		NotImplementedError : If there is no supported file system on the device.
+		RuntimeError : If the device is mounted or a command fails, for example because the new size is too small.
+		ValueError : If the size is invalid.
 		"""
+		size_bytes = self.parse_size(size)
 		type = self.get_filesystem_type()
 		if type not in RESIZABLE_FILESYSTEMS:
 			raise NotImplementedError(f"Resizing of file system {type!r} on {self.dev!r} is not supported")
 		if self.is_mounted():
 			raise RuntimeError(f"Cannot resize file system, {self.dev!r} is mounted")
 
-		logger.info("Resizing %s file system on %r to %s", type, self.dev, f"{size} bytes" if size else "device size")
+		logger.info("Resizing %s file system on %r to %s", type, self.dev, f"{size_bytes} bytes" if size_bytes else "device size")
 		if type in EXT_FILESYSTEMS:
 			# Exit code 1: errors corrected
 			_run_command(["e2fsck", "-f", "-p", self.dev], valid_returncodes=[0, 1])
 			# Unit "s" is always 512 byte sectors
-			_run_command(["resize2fs", self.dev] + ([f"{size // 512}s"] if size else []))
+			_run_command(["resize2fs", self.dev] + ([f"{size_bytes // 512}s"] if size_bytes else []))
 		else:
 			# ntfsresize asks for confirmation, but refuses to resize an inconsistent file system
-			_run_command(["ntfsresize", "--no-progress-bar"] + (["--size", str(size)] if size else []) + [self.dev], input="y\n")
+			_run_command(
+				["ntfsresize", "--no-progress-bar"] + (["--size", str(size_bytes)] if size_bytes else []) + [self.dev], input="y\n"
+			)
 
 	def create_filesystem(self, type: str, label: str | None = None) -> None:
+		"""
+		Create a file system on the device. Existing data is lost.
+
+		Parameters
+		----------
+		type : str
+			The type of the file system, for example "ext4", "ntfs" or "fat32".
+			The matching mkfs.<type> command is used.
+
+		label : str, optional
+			The label of the file system.
+
+		Raises
+		------
+		RuntimeError : If the mkfs command fails.
+		"""
 		type = type.lower()
 		args = []
 		if type in ("fat32", "vfat"):
@@ -283,11 +647,49 @@ class StorageDevice:
 		_run_command([f"mkfs.{type}"] + args + [self.dev])
 
 
-TPartition = TypeVar("TPartition", bound="Partition")
-
-
 class Partition(StorageDevice):
-	unit_to_exp = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8}  # noqa: RUF012
+	"""
+	A partition of a disk.
+
+	Instances are created by the partition table. A partition read from the partition table is bound to the
+	table at the time it was read, use the partition table to get the current state after a change.
+
+	Parameters
+	----------
+	partition_table : PartitionTable
+		The partition table the partition belongs to.
+
+	number : int
+		The number of the partition.
+
+	type : str
+		The type of the partition.
+
+	start : str | int, optional
+		The start of the partition, see StorageDevice.parse_size for the accepted formats.
+		If not given, the partition starts at the first free and aligned position.
+
+	size : str | int, optional
+		The size of the partition, see StorageDevice.parse_size for the accepted formats.
+		If not given, the partition uses the remaining space.
+
+	path : Path | str, optional
+		Path of the partition device.
+
+	Attributes
+	----------
+	number : int
+		The number of the partition.
+
+	type : str
+		The type of the partition.
+
+	start : int
+		The start of the partition in bytes, 0 if not given.
+
+	size : int
+		The size of the partition in bytes, 0 if not given.
+	"""
 
 	def __init__(
 		self,
@@ -304,57 +706,95 @@ class Partition(StorageDevice):
 		self.partition_table: PartitionTable = partition_table  # ty: ignore[incompatible-mutable-override]
 		self.number = number
 		self.type = type.lower()
-		self.input_start, self.start = self._process_offset(start)
-		self.input_size, self.size = self._process_offset(size)
+		self.start = self.parse_size(start)
+		self.size = self.parse_size(size)
 
-	def _process_offset(self, value: str | int | None) -> tuple[str | int, int]:
-		# sfdisk takes sectors or values of KiB, MiB, GiB, TiB, PiB, EiB, ZiB and YiB
-		# "-" or empty value can be use to set start value automatically
-		if value is None:
-			return "-", 0
+	def parse_size(self, value: str | int | None) -> int:
+		"""
+		Convert a size or an offset to bytes, see StorageDevice.parse_size for the accepted formats.
 
-		sector_size = self.partition_table.sector_size
+		The sector size is taken from the partition table. Percentages refer to the size of the disk.
 
-		if isinstance(value, int):
-			# Sectors
-			return value, value * sector_size
+		Parameters
+		----------
+		value : str | int, optional
+			The value to convert.
 
-		match = re.search(r"^(\d+)(\D+)$", value)
-		if not match:
-			raise ValueError(f"Invalid value {value!r}")
+		Returns
+		-------
+		int : The value in bytes, 0 if the value is not given.
+		"""
+		return _parse_size(value, sector_size=self.partition_table.sector_size, disk_size=self.partition_table.device.size)
 
-		unit = match.group(2).upper()
-		value = int(match.group(1))
-		exp = 0
+	@property
+	def start_sector(self) -> int:
+		"""The start of the partition in sectors."""
+		return self.start // self.partition_table.sector_size
 
-		if unit == "%":
-			if value < 0 or value > 100:
-				raise ValueError(f"Invalid percentage value {value!r}")
-			size = self.partition_table.device.size
-			if not size:
-				raise ValueError("Percentage value is not supported because size of device is unknown")
-			value = round(size * value / 100)
-		else:
-			exp = self.unit_to_exp.get(unit[0], 0)
-			if not exp:
-				raise ValueError(f"Invalid unit {match.group(2)!r}")
-			if "I" in unit:
-				return f"{value}{unit[0]}iB", value * 1024**exp
-
-		# Use MiB as unit to make sfdisk align correctly
-		val = int(value * (1000**exp / 1024**2)) or 1
-		return f"{val}MiB", val * 1024**2
+	@property
+	def size_sectors(self) -> int:
+		"""The size of the partition in sectors."""
+		return self.size // self.partition_table.sector_size
 
 	def __str__(self) -> str:
 		return f"{self.__class__.__name__}(number={self.number}, start={self.start}, size={self.size})"
 
 	__repr__ = __str__
 
+	def _sfdisk_geometry(self) -> str:
+		"""The start and size of the partition as fields of an sfdisk script line, empty if not given."""
+		start = f",start={self.start_sector}" if self.start else ""
+		size = f",size={self.size_sectors}" if self.size else ""
+		return start + size
+
 	def sfdisk_command(self) -> str:
+		"""
+		Get the sfdisk script line that describes the partition.
+
+		Returns
+		-------
+		str : The script line. The base class returns an empty string, the subclasses return the line for their partition table type.
+		"""
 		return ""
 
 
 class MBRPartition(Partition):
+	"""
+	A partition of an MBR partition table.
+
+	Parameters
+	----------
+	partition_table : MBRPartitionTable
+		The partition table the partition belongs to.
+
+	number : int
+		The number of the partition, 1 to 4 for primary partitions.
+
+	type : str
+		The type of the partition, a hex value like "83" or an alias like "linux".
+
+	start : str | int, optional
+		The start of the partition, see StorageDevice.parse_size for the accepted formats.
+
+	size : str | int, optional
+		The size of the partition, see StorageDevice.parse_size for the accepted formats.
+
+	path : Path | str, optional
+		Path of the partition device.
+
+	bootable : bool, default: False
+		Whether the partition is marked as active.
+
+	Attributes
+	----------
+	bootable : bool
+		Whether the partition is marked as active.
+
+	Raises
+	------
+	ValueError : If the number or the type is invalid.
+	"""
+
 	def __init__(
 		self,
 		partition_table: MBRPartitionTable,
@@ -379,12 +819,29 @@ class MBRPartition(Partition):
 		self.bootable = bootable
 
 	def sfdisk_command(self) -> str:
-		# "-" is only valid for newer sfdisk versions
-		start = f",start={self.input_start}" if self.input_start and self.input_start != "-" else ""
-		size = f",size={self.input_size}" if self.input_size and self.input_size != "-" else ""
-		return f"type={self.type}{start}{size}{',bootable' if self.bootable else ''}\n"
+		"""
+		Get the sfdisk script line that describes the partition.
+
+		Returns
+		-------
+		str : The script line.
+		"""
+		return f"type={self.type}{self._sfdisk_geometry()}{',bootable' if self.bootable else ''}\n"
 
 	def write_boot_record(self, type: str | None = None) -> None:
+		"""
+		Write a boot record to the partition with ms-sys.
+
+		Parameters
+		----------
+		type : str, optional
+			The type of the boot record, for example "ntfs" or "fat32".
+			If not given, ms-sys selects the type for the file system of the partition.
+
+		Raises
+		------
+		RuntimeError : If the boot record could not be written.
+		"""
 		arg = "-w"
 		if type:
 			arg = f"--{type.lower()}"
@@ -399,6 +856,54 @@ class MBRPartition(Partition):
 
 
 class GPTPartition(Partition):
+	"""
+	A partition of a GPT partition table.
+
+	Parameters
+	----------
+	partition_table : GPTPartitionTable
+		The partition table the partition belongs to.
+
+	number : int
+		The number of the partition, 1 to 128.
+
+	type : str
+		The type of the partition, a UUID or an alias like "linux", "swap" or "uefi".
+
+	start : str | int, optional
+		The start of the partition, see StorageDevice.parse_size for the accepted formats.
+
+	size : str | int, optional
+		The size of the partition, see StorageDevice.parse_size for the accepted formats.
+
+	path : Path | str, optional
+		Path of the partition device.
+
+	name : str, optional
+		The name of the partition.
+
+	uuid : str | UUID, optional
+		The UUID of the partition, generated if not given.
+
+	attrs : str, optional
+		The GPT attributes, see set_attrs.
+
+	Attributes
+	----------
+	name : str | None
+		The name of the partition.
+
+	uuid : str
+		The UUID of the partition.
+
+	attrs : str
+		The GPT attributes, a comma separated list.
+
+	Raises
+	------
+	ValueError : If the number, the type, the UUID or the attributes are invalid.
+	"""
+
 	def __init__(
 		self,
 		partition_table: GPTPartitionTable,
@@ -424,16 +929,31 @@ class GPTPartition(Partition):
 		self._set_attrs(attrs)
 
 	def _set_uuid(self, uuid: str | UUID | None) -> None:
+		"""Set the UUID in the object only, a new UUID is generated if none is given."""
 		if not uuid:
 			uuid = uuid4()
 		self.uuid = str(uuid if isinstance(uuid, UUID) else UUID(uuid))
 
 	def set_uuid(self, uuid: str | UUID) -> None:
+		"""
+		Change the UUID of the partition on the disk.
+
+		Parameters
+		----------
+		uuid : str | UUID
+			The new UUID.
+
+		Raises
+		------
+		ValueError : If the UUID is invalid.
+		RuntimeError : If sfdisk fails.
+		"""
 		self._set_uuid(uuid)
 		logger.info("Setting %r uuid to %r", self, self.uuid)
 		_run_command(["sfdisk", "--part-uuid", self.partition_table.device.dev, str(self.number), self.uuid])
 
 	def _set_type(self, type: str | UUID | None) -> str:
+		"""Set the type in the object only. An alias is resolved to its UUID, no type means the unused entry."""
 		if not type:
 			self.type = "00000000-0000-0000-0000-000000000000"
 			return self.type
@@ -455,23 +975,46 @@ class GPTPartition(Partition):
 		return self.type
 
 	def set_type(self, type: str | UUID | None) -> None:
+		"""
+		Change the type of the partition on the disk.
+
+		Parameters
+		----------
+		type : str | UUID, optional
+			The new type, a UUID or an alias like "linux", "swap" or "uefi".
+
+		Raises
+		------
+		ValueError : If the type is invalid.
+		RuntimeError : If sfdisk fails.
+		"""
 		self._set_type(type)
 		logger.info("Setting %r type to %r", self, self.type)
 		_run_command(["sfdisk", "--part-type", self.partition_table.device.dev, str(self.number), self.type])
 
 	def _set_name(self, name: str | None) -> None:
+		"""Set the name in the object only."""
 		self.name = name
 
 	def set_name(self, name: str) -> None:
+		"""
+		Change the name of the partition on the disk.
+
+		Parameters
+		----------
+		name : str
+			The new name.
+
+		Raises
+		------
+		RuntimeError : If sfdisk fails.
+		"""
 		self._set_name(name)
 		logger.info("Setting %r name to %r", self, self.name)
 		_run_command(["sfdisk", "--part-label", self.partition_table.device.dev, str(self.number), self.name or ""])
 
 	def _set_attrs(self, attrs: str | None) -> None:
-		"""
-		Attributes as accepted by sfdisk: a comma or space separated list of
-		names (RequiredPartition, NoBlockIOProtocol, LegacyBIOSBootable) and bit numbers (optionally prefixed with "GUID:").
-		"""
+		"""Validate the attributes and set them in the object only, see set_attrs for the format."""
 		items = [item for item in re.split(r"[,\s]+", attrs or "") if item]
 		for item in items:
 			if not GPT_ATTR_RE.match(item):
@@ -479,26 +1022,86 @@ class GPTPartition(Partition):
 		self.attrs = ",".join(items)
 
 	def resize(self, size: str | int | None = None, *, resize_filesystem: bool = True) -> None:
-		"""Resize the partition and its file system, see GPTPartitionTable.resize_partition"""
+		"""
+		Resize the partition and its file system, see GPTPartitionTable.resize_partition.
+
+		The start and size of this object are updated.
+
+		Parameters
+		----------
+		size : str | int, optional
+			The new size, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition is grown as far as possible.
+
+		resize_filesystem : bool, default: True
+			Whether to resize the file system together with the partition.
+		"""
 		table = cast("GPTPartitionTable", self.partition_table)
 		resized = table.resize_partition(self.number, size, resize_filesystem=resize_filesystem)
 		self.start, self.size = resized.start, resized.size
-		self.input_start, self.input_size = resized.input_start, resized.input_size
 
 	def set_attrs(self, attrs: str | None) -> None:
+		"""
+		Change the GPT attributes of the partition on the disk.
+
+		Parameters
+		----------
+		attrs : str, optional
+			Comma or space separated list of attribute names (RequiredPartition, NoBlockIOProtocol, LegacyBIOSBootable)
+			and bit numbers, optionally prefixed with "GUID:". None or an empty string clears all attributes.
+
+		Raises
+		------
+		ValueError : If an attribute is invalid.
+		RuntimeError : If sfdisk fails.
+		"""
 		self._set_attrs(attrs)
 		logger.info("Setting %r attributes to %r", self, self.attrs)
 		_run_command(["sfdisk", "--part-attrs", self.partition_table.device.dev, str(self.number), self.attrs])
 
 	def sfdisk_command(self) -> str:
+		"""
+		Get the sfdisk script line that describes the partition.
+
+		Returns
+		-------
+		str : The script line.
+		"""
 		name = f',name="{self.name}"' if self.name is not None else ""
 		attrs = f',attrs="{self.attrs}"' if self.attrs else ""
-		start = f",start={self.input_start}" if self.input_start and self.input_start != "-" else ""
-		size = f",size={self.input_size}" if self.input_size and self.input_size != "-" else ""
-		return f"type={self.type},uuid={self.uuid}{name}{attrs}{start}{size}\n"
+		return f"type={self.type},uuid={self.uuid}{name}{attrs}{self._sfdisk_geometry()}\n"
 
 
 class PartitionTable[TPartition: "Partition"]:
+	"""
+	The partition table of a device. Use MBRPartitionTable or GPTPartitionTable.
+
+	The partitions are read when the table is read from the device. Changing the table on the device
+	re-reads it, so partition objects obtained before the change are outdated.
+
+	Parameters
+	----------
+	device : StorageDevice
+		The device the partition table is stored on.
+
+	id : str | int
+		The identifier of the partition table.
+
+	Attributes
+	----------
+	device : StorageDevice
+		The device the partition table is stored on.
+
+	id : str | int
+		The identifier of the partition table.
+
+	sector_size : int
+		The sector size of the device in bytes, set when the table is read.
+
+	last_lba : int | None
+		The last usable sector, set when the table is read. Only GPT has a limit.
+	"""
+
 	label = ""
 	partition_type = Partition
 
@@ -516,10 +1119,28 @@ class PartitionTable[TPartition: "Partition"]:
 
 	@classmethod
 	def _read_data(cls, device: StorageDevice) -> dict:
+		"""Partition table of the device as dictionary from sfdisk."""
 		return json.loads(_run_command(["sfdisk", "-J", device.dev]))
 
 	@classmethod
 	def from_device(cls, device: StorageDevice) -> MBRPartitionTable | GPTPartitionTable:
+		"""
+		Read the partition table of a device.
+
+		Parameters
+		----------
+		device : StorageDevice
+			The device to read the partition table from.
+
+		Returns
+		-------
+		MBRPartitionTable | GPTPartitionTable : The partition table of the device.
+
+		Raises
+		------
+		RuntimeError : If the device has no partition table.
+		NotImplementedError : If the type of the partition table is not supported.
+		"""
 		data = cls._read_data(device)
 		label = data["partitiontable"]["label"]
 		partition_table: GPTPartitionTable | MBRPartitionTable
@@ -533,43 +1154,41 @@ class PartitionTable[TPartition: "Partition"]:
 		return partition_table
 
 	def _set_id(self, id: str | int | UUID) -> None:
+		"""Set the identifier in the object only."""
 		self.id = id
 
 	@property
 	def str_id(self) -> str:
+		"""The identifier as used in sfdisk scripts."""
 		return str(self.id)
 
 	def _set_label(self) -> None:
+		"""Write a new, empty partition table with the identifier to the device."""
 		_run_command(["sfdisk", self.device.dev], input=f"label: {self.label}\nlabel-id: {self.str_id}\nwrite\n")
 
 	def set_id(self, id: str | int | UUID | None = None) -> None:
+		"""
+		Change the identifier of the partition table on the device.
+
+		Parameters
+		----------
+		id : str | int | UUID, optional
+			The new identifier. If not given, the current identifier is written again.
+		"""
 		if id:
 			self._set_id(id)
 		self._set_label()
 
 	def create(self) -> None:
+		"""Write a new, empty partition table to the device. Existing partitions are lost."""
 		logger.info("Creating partition table %s on %r", self, self.device.dev)
 		self._set_label()
 
-	def _ioctl_read(self, code: int) -> int:
-		buf = bytearray(struct.calcsize("I"))
-		with open(self.device.dev, "rb") as f:
-			fcntl.ioctl(f.fileno(), code, buf)
-		return int(struct.unpack("I", buf)[0])
-
-	def _get_sector_size(self) -> int:
-		try:
-			return self._ioctl_read(BLKSSZGET)
-		except OSError as err:
-			logger.warning("Failed to get sector size using ioctl, defaulting to 512: %s", err)
-			if err.errno != errno.ENOTTY:  # not a block device
-				raise
-		return 512
-
 	def read(self) -> None:
+		"""Read the identifier, the sector size and the partitions from the device."""
 		data = self._read_data(self.device)
 		self._set_id(data["partitiontable"]["id"])
-		self.sector_size = self._get_sector_size()
+		self.sector_size = self.device.get_sector_size()
 		self.last_lba = data["partitiontable"].get("lastlba")
 		self._partitions = {}
 		number_re = re.compile(r"\D(\d+)$")
@@ -584,11 +1203,13 @@ class PartitionTable[TPartition: "Partition"]:
 			self._partitions[number] = partition_type(self, number, **part)  # type: ignore
 
 	def _refresh_kernel_partitions(self) -> None:
+		"""Let the kernel re-read the partitions of a block device and wait for the device nodes."""
 		if self.device.path.is_block_device():
 			_run_command(["partprobe", self.device.dev])
 			_run_command(["udevadm", "settle", "--timeout=30"])
 
 	def _create_partition(self, partition: TPartition) -> TPartition:
+		"""Write the partition to the device and return it as read back from the device."""
 		logger.info("Creating partition: %s", partition)
 		_run_command(["sfdisk", "-N", str(partition.number), self.device.dev], input=partition.sfdisk_command())
 		self.read()
@@ -600,19 +1221,55 @@ class PartitionTable[TPartition: "Partition"]:
 		return created_partition
 
 	def get_partition(self, number: int) -> TPartition:
+		"""
+		Get a partition.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		Returns
+		-------
+		TPartition : The partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist.
+		"""
 		try:
 			return self._partitions[number]
 		except KeyError as err:
 			raise ValueError(f"Partition {number} does not exist") from err
 
 	def get_partitions(self) -> list[TPartition]:
+		"""
+		Get all partitions.
+
+		Returns
+		-------
+		list[TPartition] : The partitions in the order of the partition table.
+		"""
 		return list(self._partitions.values())
 
 	@property
 	def partitions(self) -> list[TPartition]:
+		"""All partitions, see get_partitions."""
 		return self.get_partitions()
 
 	def delete_partition(self, number: int) -> None:
+		"""
+		Delete a partition from the device.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist.
+		"""
 		partition = self._partitions.get(number)
 		if not partition:
 			raise ValueError(f"Partition {number} does not exist")
@@ -622,6 +1279,18 @@ class PartitionTable[TPartition: "Partition"]:
 
 
 class MBRPartitionTable(PartitionTable):
+	"""
+	An MBR (DOS) partition table.
+
+	Parameters
+	----------
+	device : StorageDevice
+		The device the partition table is stored on.
+
+	id : int | str, optional
+		The 32 bit disk identifier as number or hex string, random if not given.
+	"""
+
 	label = "dos"
 	partition_type = MBRPartition
 
@@ -630,12 +1299,14 @@ class MBRPartitionTable(PartitionTable):
 		self._partitions: dict[int, MBRPartition] = {}
 
 	def _set_id(self, id: str | int | UUID) -> None:
+		"""Set the identifier in the object only. A string is interpreted as hex number."""
 		if isinstance(id, str):
 			id = int(id, base=16)
 		self.id = int(id)
 
 	@property
 	def str_id(self) -> str:
+		"""The identifier as hex string, for example "0x1a2b3c4d"."""
 		return f"0x{self.id:08x}"
 
 	def create_partition(
@@ -647,15 +1318,74 @@ class MBRPartitionTable(PartitionTable):
 		size: str | int | None = None,
 		bootable: bool = False,
 	) -> MBRPartition:
+		"""
+		Create a partition on the device.
+
+		Parameters
+		----------
+		type : str
+			The type of the partition, a hex value like "83" or an alias like "linux".
+
+		number : int, optional
+			The number of the partition. If not given, the number following the last partition is used.
+
+		start : str | int, optional
+			The start of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition starts at the first free and aligned position.
+
+		size : str | int, optional
+			The size of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition uses the remaining space.
+
+		bootable : bool, default: False
+			Whether to mark the partition as active.
+
+		Returns
+		-------
+		MBRPartition : The created partition as read back from the device.
+
+		Raises
+		------
+		ValueError : If an argument is invalid.
+		RuntimeError : If sfdisk fails or the partition device does not exist afterwards.
+		"""
 		if number is None:
 			number = (list(self._partitions)[-1] if self._partitions else 0) + 1
 		part = MBRPartition(partition_table=self, number=number, type=type, start=start, size=size, bootable=bootable)
 		return self._create_partition(part)
 
 	def get_partition(self, number: int) -> MBRPartition:
+		"""
+		Get a partition.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		Returns
+		-------
+		MBRPartition : The partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist.
+		"""
 		return super().get_partition(number)
 
 	def write_boot_record(self, type: str | None = None) -> None:
+		"""
+		Write a boot record to the MBR of the disk with ms-sys.
+
+		Parameters
+		----------
+		type : str, optional
+			The type of the boot record, for example "mbr7". If not given, ms-sys selects the type, falling back to mbr7.
+
+		Raises
+		------
+		RuntimeError : If the boot record could not be written.
+		"""
 		arg = "-w"
 		if type:
 			arg = f"--{type.lower()}"
@@ -668,11 +1398,21 @@ class MBRPartitionTable(PartitionTable):
 	def convert_to_gpt(self) -> GPTPartitionTable:
 		"""
 		Replace the MBR partition table by a GPT partition table.
+
 		Partition positions and sizes are preserved, so the data on the partitions is not touched.
 		The extended partition is dropped and logical partitions become primary GPT partitions.
 		The MBR bootable flag is mapped to the GPT attribute LegacyBIOSBootable.
 		Partitions are renumbered consecutively. Partition UUIDs and the disk id are newly generated.
 		Boot code in the MBR is replaced by a protective MBR.
+
+		Returns
+		-------
+		GPTPartitionTable : The new partition table, also available as attribute partition_table of the device.
+
+		Raises
+		------
+		ValueError : If a partition type cannot be converted.
+		RuntimeError : If the first partition starts too early or the last one ends too late for a GPT, or sfdisk fails.
 		"""
 		self.read()
 		device = self.device
@@ -681,7 +1421,7 @@ class MBRPartitionTable(PartitionTable):
 		gpt.sector_size = sector_size
 
 		mbr_partitions = [
-			part for part in sorted(self._partitions.values(), key=lambda p: int(p.input_start)) if not _is_empty_mbr_type(part.type)
+			part for part in sorted(self._partitions.values(), key=lambda p: p.start_sector) if not _is_empty_mbr_type(part.type)
 		]
 		gpt_partitions: list[GPTPartition] = []
 		for part in mbr_partitions:
@@ -692,21 +1432,21 @@ class MBRPartitionTable(PartitionTable):
 					gpt,
 					len(gpt_partitions) + 1,
 					type=_mbr_type_to_gpt_type(part.type),
-					start=int(part.input_start),
-					size=int(part.input_size),
+					start=part.start_sector,
+					size=part.size_sectors,
 					attrs=GPT_LEGACY_BIOS_BOOTABLE if part.bootable else None,
 				)
 			)
 
 		if gpt_partitions:
-			first_start = min(int(part.input_start) for part in gpt_partitions)
+			first_start = min(part.start_sector for part in gpt_partitions)
 			if first_start < GPT_FIRST_USABLE_LBA:
 				raise RuntimeError(
 					f"Cannot convert to GPT: first partition starts at sector {first_start}, GPT needs {GPT_FIRST_USABLE_LBA} sectors"
 				)
 			if device.size:
 				last_usable = device.size // sector_size - GPT_BACKUP_SECTORS - 1
-				last_end = max(int(part.input_start) + int(part.input_size) - 1 for part in gpt_partitions)
+				last_end = max(part.start_sector + part.size_sectors - 1 for part in gpt_partitions)
 				if last_end > last_usable:
 					raise RuntimeError(
 						f"Cannot convert to GPT: last partition ends at sector {last_end}, "
@@ -728,6 +1468,18 @@ class MBRPartitionTable(PartitionTable):
 
 
 class GPTPartitionTable(PartitionTable):
+	"""
+	A GPT partition table.
+
+	Parameters
+	----------
+	device : StorageDevice
+		The device the partition table is stored on.
+
+	id : UUID | str, optional
+		The disk GUID, random if not given.
+	"""
+
 	label = "gpt"
 	partition_type = GPTPartition
 
@@ -736,6 +1488,7 @@ class GPTPartitionTable(PartitionTable):
 		self._partitions: dict[int, GPTPartition] = {}
 
 	def _set_id(self, id: str | int | UUID) -> None:
+		"""Set the identifier in the object only."""
 		if not isinstance(id, UUID):
 			self.id = str(UUID(str(id)))
 		else:
@@ -751,29 +1504,104 @@ class GPTPartitionTable(PartitionTable):
 		name: str | None = None,
 		uuid: str | None = None,
 	) -> GPTPartition:
+		"""
+		Create a partition on the device.
+
+		Parameters
+		----------
+		type : str
+			The type of the partition, a UUID or an alias like "linux", "swap" or "uefi".
+
+		number : int, optional
+			The number of the partition. If not given, the number following the last partition is used.
+
+		start : str | int, optional
+			The start of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition starts at the first free and aligned position.
+
+		size : str | int, optional
+			The size of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition uses the remaining space.
+
+		name : str, optional
+			The name of the partition.
+
+		uuid : str, optional
+			The UUID of the partition, generated if not given.
+
+		Returns
+		-------
+		GPTPartition : The created partition as read back from the device.
+
+		Raises
+		------
+		ValueError : If an argument is invalid.
+		RuntimeError : If sfdisk fails or the partition device does not exist afterwards.
+		"""
 		if number is None:
 			number = (list(self._partitions)[-1] if self._partitions else 0) + 1
 		part = GPTPartition(partition_table=self, number=number, type=type, start=start, size=size, name=name, uuid=uuid)
 		return self._create_partition(part)
 
 	def get_partition(self, number: int) -> GPTPartition:
+		"""
+		Get a partition.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		Returns
+		-------
+		GPTPartition : The partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist.
+		"""
 		return super().get_partition(number)
 
 	def resize_partition(self, number: int, size: str | int | None = None, *, resize_filesystem: bool = True) -> GPTPartition:
 		"""
-		Resize a partition, the start of the partition is kept.
-		If size is not given, the partition is grown as far as possible.
+		Resize a partition. The start of the partition is kept.
+
 		The file system is resized together with the partition. When shrinking, the file system is
 		shrunk first and the partition afterwards, when growing, the order is reversed, so no data is lost.
-		Only unmounted ext2/3/4 and NTFS file systems are supported, use resize_filesystem=False to only resize the partition.
+		Only unmounted ext2/3/4 and NTFS file systems are supported.
+		Partition objects obtained before are outdated afterwards, the returned partition is current.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		size : str | int, optional
+			The new size of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition is grown as far as possible, up to the next partition or the end of the disk.
+
+		resize_filesystem : bool, default: True
+			Whether to resize the file system together with the partition.
+			If False, only the partition is resized, which destroys data when shrinking a partition that contains a file system.
+			A partition without a recognized file system is always resized without it.
+
+		Returns
+		-------
+		GPTPartition : The resized partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist or the size is invalid or exceeds the available space.
+		NotImplementedError : If the file system on the partition cannot be resized.
+		RuntimeError : If the partition is mounted, or a command fails, for example because the file system is too full to shrink.
 		"""
 		self.read()
 		partition = self.get_partition(number)
 		sector_size = self.sector_size
-		start = partition.start // sector_size
-		current_size = partition.size // sector_size
+		start = partition.start_sector
+		current_size = partition.size_sectors
 
-		following = [p.start // sector_size for p in self._partitions.values() if p.start > partition.start]
+		following = [p.start_sector for p in self._partitions.values() if p.start > partition.start]
 		if following:
 			max_end = min(following) - 1
 		elif self.last_lba is not None:
@@ -784,14 +1612,11 @@ class GPTPartitionTable(PartitionTable):
 			raise RuntimeError("Cannot determine the last usable sector")
 		max_size = max_end - start + 1
 
-		if size is None:
+		new_size = partition.parse_size(size) // sector_size
+		if not new_size:
 			new_size = max_size
-		else:
-			new_size = partition._process_offset(size)[1] // sector_size
-			if new_size < 1:
-				raise ValueError(f"Invalid size {size!r}")
-			if new_size > max_size:
-				raise ValueError(f"Size {size!r} exceeds the available space of {max_size} sectors")
+		elif new_size > max_size:
+			raise ValueError(f"Size {size!r} exceeds the available space of {max_size} sectors")
 		if new_size == current_size:
 			return partition
 
@@ -806,7 +1631,7 @@ class GPTPartitionTable(PartitionTable):
 
 		logger.info("Resizing %s from %d to %d sectors", partition, current_size, new_size)
 		if filesystem and new_size < current_size:
-			partition.resize_filesystem(new_size * sector_size)
+			partition.resize_filesystem(new_size)
 
 		new_partition = GPTPartition(
 			self, number, type=partition.type, start=start, size=new_size, name=partition.name, uuid=partition.uuid, attrs=partition.attrs

@@ -138,6 +138,100 @@ def test_process_offset() -> None:
 	assert part.size == 0
 
 
+@pytest.mark.parametrize("sector_size", [512, 4096])
+@pytest.mark.parametrize(
+	("value", "expected"),
+	[
+		(None, 0),
+		("", 0),
+		("-", 0),
+		(1, 1),
+		("2048", 2048),
+		("4KiB", 4096),
+		("4096B", 4096),
+		("10MiB", 10 * 1024**2),
+		("10 MiB", 10 * 1024**2),
+		("10mib", 10 * 1024**2),
+		("1.5GiB", 1610612736),
+		("10M", 9 * 1024**2),
+		("10MB", 9 * 1024**2),
+		("10m", 9 * 1024**2),
+		("1GB", 953 * 1024**2),
+		("1.5 GB", 1430 * 1024**2),
+		("50%", 50 * 1024**3),
+		("12.5%", 12800 * 1024**2),
+		("100%", 100 * 1024**3),
+	],
+)
+def test_parse_size_converts_units_to_bytes(
+	monkeypatch: pytest.MonkeyPatch, sector_size: int, value: str | int | None, expected: int
+) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: sector_size)
+	device = StorageDevice(path="/dev/test")
+	device.size = 100 * 1024**3
+	table = GPTPartitionTable(device)
+	table.sector_size = sector_size
+	partition = GPTPartition(table, 1, type="linux")
+
+	# Sectors depend on the sector size
+	if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
+		expected = int(value) * sector_size
+	assert device.parse_size(value) == expected
+	assert partition.parse_size(value) == expected
+
+
+@pytest.mark.parametrize(
+	("value", "message"),
+	[
+		(0, "must be greater than zero"),
+		(-1, "must be greater than zero"),
+		("0", "must be greater than zero"),
+		("0MiB", "must be greater than zero"),
+		("0%", "smaller than 1 MiB"),
+		("1K", "smaller than 1 MiB"),
+		("1KB", "smaller than 1 MiB"),
+		("1KiB", "not a multiple of the sector size"),
+		("100B", "not a multiple of the sector size"),
+		("1.5B", "not a whole number of bytes"),
+		("1.5", "must be an integer"),
+		("101%", "greater than 100"),
+		("-5M", "expected a number"),
+		("invalid", "expected a number"),
+		("10Mxyz", "expected a number"),
+		("10iB", "expected a number"),
+		("3X", "expected a number"),
+	],
+)
+def test_parse_size_raises_on_invalid_value(monkeypatch: pytest.MonkeyPatch, value: str | int, message: str) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 4096)
+	device = StorageDevice(path="/dev/test")
+	device.size = 100 * 1024**3
+
+	with pytest.raises(ValueError, match=message):
+		device.parse_size(value)
+
+
+def test_parse_size_raises_on_percentage_without_device_size(monkeypatch: pytest.MonkeyPatch) -> None:
+	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 512)
+
+	with pytest.raises(ValueError, match="known size of the device"):
+		StorageDevice(path="/dev/test").parse_size("10%")
+
+
+@pytest.mark.parametrize("value", ["10MiB", "10MB", "10M", "20480", 20480, "30%"])
+def test_functions_accept_the_same_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | int) -> None:
+	table = _create_gpt_image(tmp_path / "dev")
+	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: None)
+	expected = table.get_partition(1).parse_size(value)
+
+	assert GPTPartition(table, 3, type="linux", start=value, size=value).size == expected
+	assert GPTPartition(table, 3, type="linux", start=value, size=value).start == expected
+	assert table.resize_partition(1, value).size == expected
+
+
 @pytest.mark.storage_utils
 def test_storage_device_info(tmp_path: Path) -> None:
 	device_path = tmp_path / "dev"
@@ -545,16 +639,8 @@ def test_partition_offset_validation_and_base_helpers(tmp_path: Path, monkeypatc
 
 	assert str(partition) == "Partition(number=1, start=0, size=0)"
 	assert partition.sfdisk_command() == ""
-	assert partition._process_offset("4KiB") == ("4KiB", 4096)
-
-	with pytest.raises(ValueError, match="Invalid value"):
-		partition._process_offset("invalid")
-	with pytest.raises(ValueError, match="Invalid percentage value"):
-		partition._process_offset("101%")
-	with pytest.raises(ValueError, match="size of device is unknown"):
-		partition._process_offset("10%")
-	with pytest.raises(ValueError, match="Invalid unit"):
-		partition._process_offset("2XB")
+	assert partition.parse_size("4KiB") == 4096
+	assert (partition.start_sector, partition.size_sectors) == (0, 0)
 
 
 def test_mbr_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -755,24 +841,24 @@ def test_partition_table_sector_size_read_create_and_delete(monkeypatch: pytest.
 	device = StorageDevice(path="/dev/test7")
 	table = GPTPartitionTable(device, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
-	monkeypatch.setattr(PartitionTable, "_ioctl_read", lambda self, code: 4096)
-	assert table._get_sector_size() == 4096
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 4096)
+	assert device.get_sector_size() == 4096
 
-	def raise_enotty(self: PartitionTable, code: int) -> int:
+	def raise_enotty(self: StorageDevice, code: int) -> int:
 		raise OSError(errno.ENOTTY, "not a block device")
 
-	monkeypatch.setattr(PartitionTable, "_ioctl_read", raise_enotty)
-	assert table._get_sector_size() == 512
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", raise_enotty)
+	assert device.get_sector_size() == 512
 
-	def raise_eio(self: PartitionTable, code: int) -> int:
+	def raise_eio(self: StorageDevice, code: int) -> int:
 		raise OSError(errno.EIO, "io error")
 
-	monkeypatch.setattr(PartitionTable, "_ioctl_read", raise_eio)
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", raise_eio)
 	with pytest.raises(OSError):
-		table._get_sector_size()
+		device.get_sector_size()
 
 	partition_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab"
-	monkeypatch.setattr(GPTPartitionTable, "_get_sector_size", lambda self: 4096)
+	monkeypatch.setattr(StorageDevice, "get_sector_size", lambda self: 4096)
 	monkeypatch.setattr(
 		GPTPartitionTable,
 		"_read_data",
@@ -989,8 +1075,9 @@ def test_resize_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
 		return ""
 
 	monkeypatch.setattr(storage_module, "_run_command", run_command)
+	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 512)
 
-	device.resize_filesystem(1024**2)
+	device.resize_filesystem("1MiB")
 	device.resize_filesystem()
 	assert [c for c in commands if c[0][0] in ("e2fsck", "resize2fs")] == [
 		(["e2fsck", "-f", "-p", "/dev/test8"], None),
@@ -1001,7 +1088,7 @@ def test_resize_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
 
 	commands.clear()
 	fs_type = "ntfs"
-	device.resize_filesystem(1024**2)
+	device.resize_filesystem(2048)  # sectors
 	device.resize_filesystem()
 	assert [c for c in commands if c[0][0] == "ntfsresize"] == [
 		(["ntfsresize", "--no-progress-bar", "--size", "1048576", "/dev/test8"], "y\n"),
