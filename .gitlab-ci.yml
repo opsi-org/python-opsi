@@ -8,14 +8,14 @@ pytest-macos:
   stage: test
   tags:
     - macos
-    - x64
+    - arm64
   except:
     variables:
       - $SKIP_TESTS
   script:
-    - export UV_PYTHON="3.14-x86_64"
+    - export UV_PYTHON="3.14-aarch64"
     - export UV_PYTHON_PREFERENCE="only-managed"
-    - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_MACOS_X64}" | sh
+    - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_MACOS_ARM64}" | sh
     - uv self update
     - uv sync --frozen
     - sudo uv run pytest --tb=short -x -o junit_family=xunit2 --junitxml=testreport_macos.xml --cov-append --cov opsi --cov-report term --cov-report xml -v tests
