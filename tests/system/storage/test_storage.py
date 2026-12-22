@@ -8,7 +8,10 @@ storage tests
 """
 
 import errno
+import os
 import platform
+import re
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, call
 from uuid import UUID, uuid4
@@ -153,6 +156,8 @@ def test_process_offset() -> None:
 		("10 MiB", 10 * 1024**2),
 		("10mib", 10 * 1024**2),
 		("1.5GiB", 1610612736),
+		("1M", 1024**2),
+		("1MB", 1024**2),
 		("10M", 9 * 1024**2),
 		("10MB", 9 * 1024**2),
 		("10m", 9 * 1024**2),
@@ -188,9 +193,9 @@ def test_parse_size_converts_units_to_bytes(
 		(-1, "must be greater than zero"),
 		("0", "must be greater than zero"),
 		("0MiB", "must be greater than zero"),
-		("0%", "smaller than 1 MiB"),
-		("1K", "smaller than 1 MiB"),
-		("1KB", "smaller than 1 MiB"),
+		("0%", "smaller than 1 MB"),
+		("1K", "smaller than 1 MB"),
+		("999KB", "smaller than 1 MB"),
 		("1KiB", "not a multiple of the sector size"),
 		("100B", "not a multiple of the sector size"),
 		("1.5B", "not a whole number of bytes"),
@@ -256,10 +261,8 @@ def test_wipe_metadata(tmp_path: Path) -> None:
 
 
 @pytest.mark.storage_utils
-def test_set_ids(tmp_path: Path) -> None:  # pylint: disable=too-many-statements
-	device_path = tmp_path / "dev"
-	device_path.write_bytes(bytearray(1 * 1024 * 1024))
-	device = StorageDevice(path=device_path)
+def test_set_ids(loop_device: Callable[[int], StorageDevice]) -> None:  # pylint: disable=too-many-statements
+	device = loop_device(1)
 
 	# GPT
 	partition_table: PartitionTable = device.create_partition_table("GPT")
@@ -342,12 +345,10 @@ def test_set_ids(tmp_path: Path) -> None:  # pylint: disable=too-many-statements
 
 
 @pytest.mark.storage_utils
-def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: disable=too-many-statements
-	device_path = tmp_path / "dev"
-	device_path.write_bytes(bytearray(50 * 1024 * 1024))
+def test_create_and_read_partition_table(loop_device: Callable[[int], StorageDevice]) -> None:  # pylint: disable=too-many-statements
+	device = loop_device(50)
 
 	# GPT
-	device = StorageDevice(path=device_path)
 	partition_table: PartitionTable = device.create_partition_table("GPT")
 	assert isinstance(partition_table, GPTPartitionTable)
 	assert isinstance(partition_table.id, str)
@@ -368,7 +369,7 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 	assert partition_table.get_partition(1).uuid
 	assert isinstance(partition_table.get_partition(1).uuid, str)
 	assert UUID(partition_table.get_partition(1).uuid)
-	assert partition_table.get_partition(2).name == "part2"
+	assert partition_table.get_partition(2).name == "part 2"
 	assert partition_table.get_partition(3).number == 3
 	assert partition_table.get_partition(3).start == 20971520
 	assert partition_table.get_partition(3).size == 11534336
@@ -377,7 +378,7 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 	assert partition_table.get_partition(5).size == 3145728
 	assert partition_table.get_partition(5).uuid == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
-	device = StorageDevice(path=device_path)
+	device = StorageDevice(path=device.dev)
 	partition_table = device.read_partition_table()
 	assert isinstance(partition_table, GPTPartitionTable)
 	assert gpt_id == partition_table.id
@@ -393,7 +394,7 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 	assert partition_table.get_partition(3).size == 11534336
 
 	# MBR
-	device = StorageDevice(path=device_path)
+	device = StorageDevice(path=device.dev)
 	partition_table = device.create_partition_table("MBR")
 	assert isinstance(partition_table, MBRPartitionTable)
 	assert isinstance(partition_table.id, int)
@@ -419,7 +420,7 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 	assert partition_table.get_partition(4).start == 33554432
 	assert partition_table.get_partition(4).size == 18874368
 
-	device = StorageDevice(path=device_path)
+	device = StorageDevice(path=device.dev)
 	partition_table = device.read_partition_table()
 	assert isinstance(partition_table, MBRPartitionTable)
 	assert mbr_id == partition_table.id
@@ -444,27 +445,21 @@ def test_create_and_read_partition_table(tmp_path: Path) -> None:  # pylint: dis
 
 
 @pytest.mark.storage_utils
-def test_create_filesystem(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-	device_path.write_bytes(bytearray(10 * 1024 * 1024))
-	device = StorageDevice(path=device_path)
+def test_create_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(10)
 	table = device.create_partition_table("GPT")
 	partition = table.create_partition(type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	partition.path.write_bytes(bytearray(partition.size))
 	partition.create_filesystem("ntfs", "test label")
 	out = _run_command(["ntfslabel", partition.dev])
 	assert out.strip() == "test label"
 
 
 @pytest.mark.storage_utils
-def test_create_boot_record(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-	device_path.write_bytes(bytearray(10 * 1024 * 1024))
-	device = StorageDevice(path=device_path)
+def test_create_boot_record(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(10)
 
 	table = device.create_partition_table(PartitionTableType.MBR)
 	partition = table.create_partition(type="07")
-	partition.path.write_bytes(bytearray(partition.size))
 	partition.create_filesystem("ntfs")
 	table.write_boot_record()
 	partition.write_boot_record()
@@ -473,7 +468,6 @@ def test_create_boot_record(tmp_path: Path) -> None:
 
 	table = device.create_partition_table("MBR")
 	partition = table.create_partition(type="0c")
-	partition.path.write_bytes(bytearray(partition.size))
 	partition.create_filesystem("fat32")
 	table.write_boot_record()
 	partition.write_boot_record()
@@ -1175,3 +1169,100 @@ def test_partition_write_boot_record_selects_file_system_specific_record(monkeyp
 	monkeypatch.setattr(storage_module, "_run_command", failing_run_command)
 	with pytest.raises(RuntimeError, match="Failed to write boot record"):
 		partition.write_boot_record("ntfs")
+
+
+def _ext4_filesystem_size(device: str) -> int:
+	out = _run_command(["dumpe2fs", "-h", device])
+	values = dict(line.split(":", 1) for line in out.splitlines() if ":" in line)
+	return int(values["Block count"]) * int(values["Block size"])
+
+
+def _ntfs_filesystem_size(device: str) -> int:
+	# --force, because ntfsresize schedules a consistency check after a resize
+	out = _run_command(["ntfsresize", "--info", "--force", "--no-progress-bar", device])
+	return int(re.search(r"Current volume size\s*:\s*(\d+) bytes", out)[1])  # ty: ignore[not-subscriptable]
+
+
+def _write_test_file(partition: Partition, mount_point: Path, content: bytes) -> None:
+	partition.mount(mount_point)
+	try:
+		partition.abs_path("data.bin").write_bytes(content)
+	finally:
+		partition.umount()
+
+
+def _read_test_file(partition: Partition, mount_point: Path) -> bytes:
+	partition.mount(mount_point)
+	try:
+		return partition.abs_path("data.bin").read_bytes()
+	finally:
+		partition.umount()
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_resizes_ext4_filesystem_without_losing_data(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
+	device = loop_device(100)
+	table = device.create_partition_table("GPT")
+	partition = table.create_partition(type="linux", start="1MiB", size="40MiB")
+	partition.create_filesystem("ext4")
+	mount_point = tmp_path / "mnt"
+	content = os.urandom(5 * 1024**2)
+	_write_test_file(partition, mount_point, content)
+
+	partition.resize("20MiB")
+	assert partition.size == 20 * 1024**2
+	assert 10 * 1024**2 < _ext4_filesystem_size(partition.dev) <= partition.size
+	_run_command(["e2fsck", "-fn", partition.dev])
+	assert _read_test_file(partition, mount_point) == content
+
+	partition.resize()
+	assert partition.size == (table.last_lba - partition.start_sector + 1) * 512  # ty: ignore[unsupported-operator]
+	assert partition.size > 90 * 1024**2
+	assert partition.size - 1024**2 < _ext4_filesystem_size(partition.dev) <= partition.size
+	_run_command(["e2fsck", "-fn", partition.dev])
+	assert _read_test_file(partition, mount_point) == content
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_grows_ntfs_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(100)
+	table = device.create_partition_table("GPT")
+	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="30MiB")
+	partition.create_filesystem("ntfs")
+	assert _ntfs_filesystem_size(partition.dev) <= 30 * 1024**2
+
+	partition.resize("60MiB")
+	assert partition.size == 60 * 1024**2
+	assert 59 * 1024**2 < _ntfs_filesystem_size(partition.dev) <= partition.size
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_shrinks_ntfs_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(100)
+	table = device.create_partition_table("GPT")
+	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="60MiB")
+	partition.create_filesystem("ntfs")
+
+	partition.resize("30MiB")
+	assert partition.size == 30 * 1024**2
+	assert 29 * 1024**2 < _ntfs_filesystem_size(partition.dev) <= partition.size
+
+
+@pytest.mark.storage_utils
+def test_convert_mbr_to_gpt_keeps_file_systems(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
+	device = loop_device(100)
+	mbr = device.create_partition_table("MBR")
+	assert isinstance(mbr, MBRPartitionTable)
+	mbr.create_partition(type="linux", start="1MiB", size="30MiB", bootable=True)
+	mbr.create_partition(type="ms_basic_data", size="30MiB")
+	mbr.get_partition(1).create_filesystem("ext4")
+	mbr.get_partition(2).create_filesystem("ntfs")
+	mount_point = tmp_path / "mnt"
+	content = os.urandom(1024**2)
+	_write_test_file(mbr.get_partition(1), mount_point, content)
+
+	gpt = mbr.convert_to_gpt()
+
+	assert [p.get_filesystem_type() for p in gpt.partitions] == ["ext4", "ntfs"]
+	assert gpt.get_partition(1).attrs == "LegacyBIOSBootable"
+	assert _read_test_file(gpt.get_partition(1), mount_point) == content

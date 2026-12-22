@@ -76,7 +76,7 @@ test:lint-and-test:
     - TXT_HEAD="\e[46m\e[1;37m" && TXT_ERROR="\e[1;31m" && TXT_CLEAR="\e[0m"
     # https://gitlab.com/gitlab-org/gitlab-foss/-/issues/41227
     - CONTAINER_ID=$(docker ps -q -f "label=com.gitlab.gitlab-runner.job.id=$CI_JOB_ID" -f "label=com.gitlab.gitlab-runner.type=build")
-    - DOCKER_COMPOSE="docker compose -f docker/python-opsi-dev/docker-compose.yml -p python-opsi-test-$CI_JOB_ID"
+    - DOCKER_COMPOSE="docker compose -f docker/python-opsi-dev/docker-compose.yml -f docker/python-opsi-dev/docker-compose.ci.yml -p python-opsi-test-$CI_JOB_ID"
     - export LOCAL_WORKSPACE_DIR=$(docker inspect $CONTAINER_ID -f "{{ range .Mounts }}{{ if eq .Destination \"/builds\" }}{{ .Source }}{{end}}{{end}}")${CI_PROJECT_DIR#/builds}
     - echo $LOCAL_WORKSPACE_DIR
 
@@ -90,7 +90,7 @@ test:lint-and-test:
   after_script:
     - 'echo "CI_JOB_STATUS: $CI_JOB_STATUS"'
     - TXT_HEAD="\e[46m\e[1;37m" && TXT_ERROR="\e[1;31m" && TXT_CLEAR="\e[0m"
-    - DOCKER_COMPOSE="docker compose -f docker/python-opsi-dev/docker-compose.yml -p python-opsi-test-$CI_JOB_ID"
+    - DOCKER_COMPOSE="docker compose -f docker/python-opsi-dev/docker-compose.yml -f docker/python-opsi-dev/docker-compose.ci.yml -p python-opsi-test-$CI_JOB_ID"
 
     - '[ "$CI_DEBUG_SERVICES" = "true" ] && $DOCKER_COMPOSE logs'
     - $DOCKER_COMPOSE logs > docker.log

@@ -94,6 +94,7 @@ def _mbr_type_to_gpt_type(type: str) -> str:
 BLKSSZGET = 0x1268
 
 _MIB = 1024**2
+_MB = 1000**2
 _SIZE_EXPONENTS = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8}
 _SIZE_RE = re.compile(r"(?P<number>\d+(?:\.\d+)?)\s*(?:(?P<prefix>[KMGTPEZY])(?:(?P<binary>i)?B)?|(?P<byte>B))?", re.IGNORECASE)
 _PERCENT_RE = re.compile(r"(?P<number>\d+(?:\.\d+)?)\s*%")
@@ -132,12 +133,11 @@ def _parse_size(value: str | int | None, *, sector_size: int, disk_size: int | N
 		return ValueError(f"Invalid size or offset {value!r}: {reason}")
 
 	def round_down_to_mib(size: Decimal) -> int:
-		"""Round a size in bytes down to whole MiB."""
+		"""Round a size in bytes down to whole MiB, but at least 1 MiB for sizes of 1 MB or more."""
 		# Decimal units and percentages are rounded down to whole MiB to keep partitions aligned
-		rounded = int(size // _MIB) * _MIB
-		if rounded < 1:
-			raise invalid("smaller than 1 MiB after conversion")
-		return rounded
+		if size < _MB:
+			raise invalid("smaller than 1 MB")
+		return max(int(size // _MIB), 1) * _MIB
 
 	if isinstance(value, int):
 		sectors = value
@@ -568,7 +568,7 @@ class StorageDevice:
 		- A number with a binary unit (KiB, MiB, GiB, TiB, PiB, EiB, ZiB, YiB) or with B for bytes is exact.
 		  The result must be a multiple of the sector size.
 		- A number with a decimal unit (K, KB, M, MB, G, GB, ... powers of 1000) or a percentage of the size of the disk
-		  is rounded down to whole MiB, so that partitions stay aligned.
+		  is rounded down to whole MiB, so that partitions stay aligned. At least 1 MB is required, 1 MB itself becomes 1 MiB.
 		- The number may contain decimals, the unit is not case sensitive and may be separated by spaces, for example "1.5 GB".
 		- None, an empty string and "-" mean that the value is not given. The result is 0.
 
@@ -583,7 +583,7 @@ class StorageDevice:
 
 		Raises
 		------
-		ValueError : If the value is invalid, zero, smaller than 1 MiB after rounding
+		ValueError : If the value is invalid, zero, smaller than 1 MB when given with a decimal unit or as percentage,
 			or not a multiple of the sector size, or if a percentage is used and the size of the disk is unknown.
 
 		Examples
@@ -643,6 +643,8 @@ class StorageDevice:
 
 		The file system is checked before it is resized.
 		Supported are unmounted ext2, ext3, ext4 and NTFS file systems.
+		ntfsresize schedules a consistency check for the next Windows boot, so an NTFS file system
+		cannot be resized again before it has been checked.
 
 		Parameters
 		----------

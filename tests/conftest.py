@@ -55,9 +55,23 @@ def _storage_utils() -> bool:
 			raise RuntimeError("ms-sys version >= 2.8.0 required")
 		check_output(["ntfslabel", "--version"])
 		check_output(["mkfs.ntfs", "--version"])
+		check_output(["ntfsresize", "--version"])
+		check_output(["losetup", "--version"])
 	except Exception:
 		return False
 	return True
+
+
+def storage_tests_required() -> bool:
+	"""Whether tests that need the storage utilities must fail instead of being skipped, set in the CI."""
+	return os.environ.get("OPSI_TEST_REQUIRE_STORAGE_UTILS") == "1"
+
+
+def skip_or_fail_storage_test(reason: str) -> None:
+	"""Skip the current test, or fail it if the storage tests are required."""
+	if storage_tests_required():
+		pytest.fail(reason)
+	pytest.skip(reason)
 
 
 @lru_cache
@@ -85,7 +99,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 			pytest.skip("Cannot run in docker")
 			return
 		if marker.name == "storage_utils" and not _storage_utils():
-			pytest.skip("Requires sfdisk/lsblk/ms-sys")
+			skip_or_fail_storage_test("Requires sfdisk, lsblk, ms-sys, ntfs-3g/ntfsprogs and losetup")
 			return
 
 	item.stash[START_THREADS_STASH_KEY] = set(threading.enumerate())

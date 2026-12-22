@@ -1,0 +1,10 @@
+# Additional configuration for the CI, use together with docker-compose.yml.
+# The storage tests create loop devices with partitions, which needs a privileged container and the device nodes of the host.
+services:
+  python-opsi-dev:
+    privileged: true
+    volumes:
+      - /dev:/dev
+    environment:
+      # Fail instead of skipping the storage tests if the tools or loop devices are not available
+      OPSI_TEST_REQUIRE_STORAGE_UTILS: "1"

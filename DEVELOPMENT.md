@@ -36,3 +36,17 @@ For tests or debugging that require Windows SYSTEM rights, start PowerShell with
 ```sh
 PsExec.exe -i -s powershell.exe
 ```
+
+## Storage Tests
+
+The tests of `opsi.system.storage` that are marked `storage_utils` run real `sfdisk`, `ms-sys`, `ntfsprogs` and `mkfs` commands on loop devices. They need root permissions and the following tools, otherwise they are skipped:
+
+- `sfdisk` and `lsblk` from util-linux 2.37.2 or newer, `losetup`, `partprobe`, `blkid` and `findmnt`
+- `ms-sys` 2.8.0 or newer
+- `ntfs-3g` and `ntfsprogs` (`mkfs.ntfs`, `ntfsresize`, `ntfslabel`), `e2fsprogs` and `dosfstools`
+
+```sh
+sudo env OPSI_TEST_REQUIRE_STORAGE_UTILS=1 .venv/bin/python -m pytest tests/system/storage
+```
+
+With `OPSI_TEST_REQUIRE_STORAGE_UTILS=1` the tests fail instead of being skipped if the tools or loop devices are missing. The CI sets it and runs the tests in a privileged container that uses the device nodes of the host (`docker/python-opsi-dev/docker-compose.ci.yml`). The tools are installed in `docker/python-opsi-dev/Dockerfile`.
