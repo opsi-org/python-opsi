@@ -19,11 +19,19 @@ logger = get_logger("opsi")
 
 @contextmanager
 def security_authorization() -> Generator[None]:
+	authorized = False
 	try:  # Allow to make changes to certificate settings
 		run_command(["security", "authorizationdb", "write", "com.apple.trust-settings.admin", "allow"], timeout=10)
+		authorized = True
+	except ProcessError as err:
+		# Newer macOS versions may deny modifying the authorization database (e.g. NO (-60005)).
+		# Continue anyway, the following security command will fail if authorization is really required.
+		logger.warning("Failed to allow changes to certificate settings, continuing without: %s", err)
+	try:
 		yield
 	finally:  # Disallow to make changes to certificate settings
-		run_command(["security", "authorizationdb", "remove", "com.apple.trust-settings.admin"], timeout=10)
+		if authorized:
+			run_command(["security", "authorizationdb", "remove", "com.apple.trust-settings.admin"], timeout=10)
 
 
 def install_ca(ca_cert: x509.Certificate) -> None:
