@@ -41,6 +41,47 @@ PARTITION_TYPE_ALIASES = {
 	"ms_basic_data": {PartitionTableType.MBR: "07", PartitionTableType.GPT: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"},
 	"ms_recovery": {PartitionTableType.MBR: "07", PartitionTableType.GPT: "de94bba4-06d1-4d40-a16a-bfd50179d6ac"},
 }
+
+# Sectors used by the primary GPT: protective MBR, header and 32 sectors partition entries
+GPT_FIRST_USABLE_LBA = 34
+GPT_DEFAULT_FIRST_LBA = 2048
+# Sectors used by the backup GPT: header and 32 sectors partition entries
+GPT_BACKUP_SECTORS = 33
+
+GPT_ATTR_RE = re.compile(r"^(?:[A-Za-z]+|(?:GUID:)?\d+)$")
+GPT_LEGACY_BIOS_BOOTABLE = "LegacyBIOSBootable"
+
+MBR_EXTENDED_TYPES = {"05", "0f", "85"}
+MBR_TO_GPT_TYPES = {
+	"82": "swap",
+	"83": "linux",
+	"8e": "lvm",
+	"ef": "uefi",
+	"fd": "raid",
+	"27": "ms_recovery",
+	**dict.fromkeys(("01", "04", "06", "07", "0b", "0c", "0e"), "ms_basic_data"),
+}
+
+
+def _normalize_mbr_type(type: str) -> str:
+	return f"{int(type, 16):02x}"
+
+
+def _is_empty_mbr_type(type: str) -> bool:
+	return _normalize_mbr_type(type) == "00"
+
+
+def _is_extended_mbr_type(type: str) -> bool:
+	return _normalize_mbr_type(type) in MBR_EXTENDED_TYPES
+
+
+def _mbr_type_to_gpt_type(type: str) -> str:
+	alias = MBR_TO_GPT_TYPES.get(_normalize_mbr_type(type))
+	if not alias:
+		raise ValueError(f"Cannot convert MBR partition type {type!r} to GPT partition type")
+	return alias
+
+
 # ioctl constants from linux/fs.h
 BLKSSZGET = 0x1268
 
@@ -341,14 +382,14 @@ class GPTPartition(Partition):
 	) -> None:
 		if number < 1 or number > 128:
 			raise ValueError(f"Invalid partition number: {number}")
-		if attrs:
-			logger.warning("GPT attributes not implemented, got: %s", attrs)
 		type = self._set_type(type)
 		super().__init__(partition_table=partition_table, number=number, type=type, start=start, size=size, path=path)
 		self.name: str | None = None
 		self._set_name(name)
 		self.uuid = ""
 		self._set_uuid(uuid)
+		self.attrs = ""
+		self._set_attrs(attrs)
 
 	def _set_uuid(self, uuid: str | UUID | None) -> None:
 		if not uuid:
@@ -394,11 +435,28 @@ class GPTPartition(Partition):
 		logger.info("Setting %r name to %r", self, self.name)
 		_run_command(["sfdisk", "--part-label", self.partition_table.device.dev, str(self.number), self.name or ""])
 
+	def _set_attrs(self, attrs: str | None) -> None:
+		"""
+		Attributes as accepted by sfdisk: a comma or space separated list of
+		names (RequiredPartition, NoBlockIOProtocol, LegacyBIOSBootable) and bit numbers (optionally prefixed with "GUID:").
+		"""
+		items = [item for item in re.split(r"[,\s]+", attrs or "") if item]
+		for item in items:
+			if not GPT_ATTR_RE.match(item):
+				raise ValueError(f"Invalid GPT attribute {item!r}")
+		self.attrs = ",".join(items)
+
+	def set_attrs(self, attrs: str | None) -> None:
+		self._set_attrs(attrs)
+		logger.info("Setting %r attributes to %r", self, self.attrs)
+		_run_command(["sfdisk", "--part-attrs", self.partition_table.device.dev, str(self.number), self.attrs])
+
 	def sfdisk_command(self) -> str:
 		name = f',name="{self.name}"' if self.name is not None else ""
+		attrs = f',attrs="{self.attrs}"' if self.attrs else ""
 		start = f",start={self.input_start}" if self.input_start and self.input_start != "-" else ""
 		size = f",size={self.input_size}" if self.input_size and self.input_size != "-" else ""
-		return f"type={self.type},uuid={self.uuid}{name}{start}{size}\n"
+		return f"type={self.type},uuid={self.uuid}{name}{attrs}{start}{size}\n"
 
 
 class PartitionTable[TPartition: "Partition"]:
@@ -560,6 +618,69 @@ class MBRPartitionTable(PartitionTable):
 			out = _run_command(["ms-sys", "-f", "--mbr7", self.device.dev])
 		if "unable" in out or "usage:" in out:
 			raise RuntimeError(f"Failed to write boot record: {out}")
+
+	def convert_to_gpt(self) -> GPTPartitionTable:
+		"""
+		Replace the MBR partition table by a GPT partition table.
+		Partition positions and sizes are preserved, so the data on the partitions is not touched.
+		The extended partition is dropped and logical partitions become primary GPT partitions.
+		The MBR bootable flag is mapped to the GPT attribute LegacyBIOSBootable.
+		Partitions are renumbered consecutively. Partition UUIDs and the disk id are newly generated.
+		Boot code in the MBR is replaced by a protective MBR.
+		"""
+		self.read()
+		device = self.device
+		sector_size = self.sector_size
+		gpt = GPTPartitionTable(device)
+		gpt.sector_size = sector_size
+
+		mbr_partitions = [
+			part for part in sorted(self._partitions.values(), key=lambda p: int(p.input_start)) if not _is_empty_mbr_type(part.type)
+		]
+		gpt_partitions: list[GPTPartition] = []
+		for part in mbr_partitions:
+			if _is_extended_mbr_type(part.type):
+				continue
+			gpt_partitions.append(
+				GPTPartition(
+					gpt,
+					len(gpt_partitions) + 1,
+					type=_mbr_type_to_gpt_type(part.type),
+					start=int(part.input_start),
+					size=int(part.input_size),
+					attrs=GPT_LEGACY_BIOS_BOOTABLE if part.bootable else None,
+				)
+			)
+
+		if gpt_partitions:
+			first_start = min(int(part.input_start) for part in gpt_partitions)
+			if first_start < GPT_FIRST_USABLE_LBA:
+				raise RuntimeError(
+					f"Cannot convert to GPT: first partition starts at sector {first_start}, GPT needs {GPT_FIRST_USABLE_LBA} sectors"
+				)
+			if device.size:
+				last_usable = device.size // sector_size - GPT_BACKUP_SECTORS - 1
+				last_end = max(int(part.input_start) + int(part.input_size) - 1 for part in gpt_partitions)
+				if last_end > last_usable:
+					raise RuntimeError(
+						f"Cannot convert to GPT: last partition ends at sector {last_end}, "
+						f"but there is no room for the backup GPT (last usable sector is {last_usable})"
+					)
+			# Default first usable sector of sfdisk is 2048, older MBR layouts (e.g. start at sector 63) need a lower value
+			first_lba = f"first-lba: {GPT_FIRST_USABLE_LBA}\n" if first_start < GPT_DEFAULT_FIRST_LBA else ""
+		else:
+			first_lba = ""
+
+		logger.info("Converting MBR partition table on %r to GPT with %d partitions", device.dev, len(gpt_partitions))
+		script = f"label: gpt\nlabel-id: {gpt.str_id}\n{first_lba}unit: sectors\n\n"
+		script += "".join(part.sfdisk_command() for part in gpt_partitions)
+		_run_command(["sfdisk", device.dev], input=script)
+		if device.path.is_block_device():
+			_run_command(["partprobe", device.dev])
+			_run_command(["udevadm", "settle", "--timeout=30"])
+		device.partition_table = gpt
+		gpt.read()
+		return gpt
 
 
 class GPTPartitionTable(PartitionTable):

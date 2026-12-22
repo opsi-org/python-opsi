@@ -638,13 +638,15 @@ def test_gpt_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPat
 	with pytest.raises(ValueError, match="Invalid partition number"):
 		GPTPartition(table, 129, type="linux")
 
-	with log_stream(LOG_WARNING, format="%(message)s") as stream:
-		partition = GPTPartition(table, 1, type="linux", start=1, size=2, name="data", uuid=partition_uuid, attrs="80")
-
-	assert "GPT attributes not implemented" in stream.getvalue()
+	partition = GPTPartition(table, 1, type="linux", start=1, size=2, name="data", uuid=partition_uuid)
 	assert partition.type == "0fc63daf-8483-4772-8e79-3d69d8477de4"
 	assert partition.uuid == str(partition_uuid)
 	assert partition.sfdisk_command() == (f'type=0fc63daf-8483-4772-8e79-3d69d8477de4,uuid={partition_uuid},name="data",start=1,size=2\n')
+	attr_partition = GPTPartition(table, 3, type="linux", attrs="RequiredPartition LegacyBIOSBootable GUID:48,60")
+	assert attr_partition.attrs == "RequiredPartition,LegacyBIOSBootable,GUID:48,60"
+	assert attr_partition.sfdisk_command().endswith(',attrs="RequiredPartition,LegacyBIOSBootable,GUID:48,60"\n')
+	with pytest.raises(ValueError, match="Invalid GPT attribute"):
+		GPTPartition(table, 3, type="linux", attrs="bad;attr")
 	assert GPTPartition(table, 2, type=None).type == "00000000-0000-0000-0000-000000000000"  # ty: ignore[invalid-argument-type]
 	assert partition._set_type(partition_uuid) == str(partition_uuid)
 
@@ -661,11 +663,13 @@ def test_gpt_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPat
 	partition.set_uuid("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 	partition.set_type(None)
 	partition.set_name("EFI")
+	partition.set_attrs("LegacyBIOSBootable")
 
 	assert commands == [
 		["sfdisk", "--part-uuid", "/dev/test5", "1", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
 		["sfdisk", "--part-type", "/dev/test5", "1", "00000000-0000-0000-0000-000000000000"],
 		["sfdisk", "--part-label", "/dev/test5", "1", "EFI"],
+		["sfdisk", "--part-attrs", "/dev/test5", "1", "LegacyBIOSBootable"],
 	]
 
 	auto_created: list[tuple[int, str]] = []
@@ -845,3 +849,49 @@ def test_partition_table_sector_size_read_create_and_delete(monkeypatch: pytest.
 	table._partitions = {3: created}
 	table.delete_partition(3)
 	assert commands[3] == (["sfdisk", "--delete", "/dev/test7", "3"], None)
+
+
+def _create_mbr_image(path: Path, script: str) -> MBRPartitionTable:
+	path.write_bytes(bytearray(50 * 1024 * 1024))
+	_run_command(["sfdisk", str(path)], input=f"label: dos\nunit: sectors\n\n{script}")
+	table = StorageDevice(path=path).read_partition_table()
+	assert isinstance(table, MBRPartitionTable)
+	return table
+
+
+def test_convert_mbr_to_gpt(tmp_path: Path) -> None:
+	device_path = tmp_path / "dev"
+	mbr = _create_mbr_image(
+		device_path,
+		"start=63, size=2000, type=83\n"
+		"start=4096, size=20480, type=7, bootable\n"
+		"start=30000, size=60000, type=5\n"
+		"start=30063, size=10000, type=82\n",
+	)
+
+	gpt = mbr.convert_to_gpt()
+	assert isinstance(gpt, GPTPartitionTable)
+	assert mbr.device.partition_table is gpt
+	assert isinstance(StorageDevice(path=device_path).read_partition_table(), GPTPartitionTable)
+	assert [p.attrs for p in gpt.partitions] == ["", "LegacyBIOSBootable", ""]
+	assert [(p.number, p.type, p.start // 512, p.size // 512) for p in gpt.partitions] == [
+		(1, "0fc63daf-8483-4772-8e79-3d69d8477de4", 63, 2000),
+		(2, "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", 4096, 20480),
+		(3, "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", 30063, 10000),
+	]
+
+
+def test_convert_mbr_to_gpt_errors(tmp_path: Path) -> None:
+	device_path = tmp_path / "dev"
+
+	# No room for the backup GPT at the end of the disk
+	mbr = _create_mbr_image(device_path, f"start=2048, size={50 * 1024**2 // 512 - 2048}, type=83\n")
+	with pytest.raises(RuntimeError, match="no room for the backup GPT"):
+		mbr.convert_to_gpt()
+	assert isinstance(StorageDevice(path=device_path).read_partition_table(), MBRPartitionTable)
+
+	# Unknown partition type
+	mbr = _create_mbr_image(device_path, "start=2048, size=2048, type=a5\n")
+	with pytest.raises(ValueError, match="Cannot convert MBR partition type"):
+		mbr.convert_to_gpt()
+	assert isinstance(StorageDevice(path=device_path).read_partition_table(), MBRPartitionTable)
