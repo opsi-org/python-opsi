@@ -13,10 +13,11 @@ import os
 import re
 import struct
 from decimal import Decimal
+from itertools import count
 from pathlib import Path, PureWindowsPath
 from random import randrange
 from subprocess import run
-from typing import Literal, cast, overload
+from typing import Any, Literal, cast, overload
 from uuid import UUID, uuid4
 
 from opsi.logging import get_logger
@@ -269,9 +270,13 @@ def get_disks() -> list[StorageDevice]:
 	"""
 	Get the disks of the system.
 
+	Returns the block devices that lsblk reports with the type "disk", which are whole physical and
+	virtual disks like SATA, NVMe and USB drives, SD cards and virtual machine disks.
+	Partitions, loop devices, optical drives, LVM volumes, dm-crypt devices and software RAID arrays are not included.
+
 	Returns
 	-------
-	list[StorageDevice] : All block devices of type disk.
+	list[StorageDevice] : The disks of the system.
 	"""
 	return [StorageDevice(path=dev["name"]) for dev in _get_block_devices() if dev.get("type") == "disk"]
 
@@ -390,7 +395,7 @@ class StorageDevice:
 			self.set_mount_point(mount_point)
 		if not self.mount_point:
 			raise RuntimeError("mount_point not defined")
-		logger.info("Mounting device %r to '%s'", self.dev, self.mount_point)
+		logger.info("Mounting device '%s' to '%s'", self.dev, self.mount_point)
 		self.mount_point.mkdir(parents=True, exist_ok=True)
 		_run_command(["mount", self.dev, str(self.mount_point)])
 
@@ -553,9 +558,9 @@ class StorageDevice:
 		try:
 			return self._ioctl_read(BLKSSZGET)
 		except OSError as err:
-			logger.warning("Failed to get sector size using ioctl, defaulting to 512: %s", err)
-			if err.errno != errno.ENOTTY:  # not a block device
+			if err.errno != errno.ENOTTY:
 				raise
+		logger.debug("'%s' is not a block device, using a sector size of 512 bytes", self.dev)
 		return 512
 
 	def parse_size(self, value: str | int | None) -> int:
@@ -631,10 +636,12 @@ class StorageDevice:
 		type = self.get_filesystem_type()
 		if type is None and allow_none:
 			return None
+		if type is None:
+			raise NotImplementedError(f"There is no recognized file system on '{self.dev}' to resize")
 		if type not in RESIZABLE_FILESYSTEMS:
-			raise NotImplementedError(f"Resizing of file system {type!r} on {self.dev!r} is not supported")
+			raise NotImplementedError(f"Resizing of file system '{type}' on '{self.dev}' is not supported")
 		if self.is_mounted():
-			raise RuntimeError(f"Cannot resize file system, {self.dev!r} is mounted")
+			raise RuntimeError(f"Cannot resize file system, '{self.dev}' is mounted")
 		return type
 
 	def resize_filesystem(self, size: str | int | None = None) -> None:
@@ -661,7 +668,10 @@ class StorageDevice:
 		size_bytes = self.parse_size(size)
 		type = self._get_resizable_filesystem_type()
 
-		logger.info("Resizing %s file system on %r to %s", type, self.dev, f"{size_bytes} bytes" if size_bytes else "device size")
+		if size_bytes:
+			logger.info("Resizing %s file system on '%s' to %d bytes", type, self.dev, size_bytes)
+		else:
+			logger.info("Growing %s file system on '%s' to the size of the device", type, self.dev)
 		if type in EXT_FILESYSTEMS:
 			# Exit code 1: errors corrected
 			_run_command(["e2fsck", "-f", "-p", self.dev], valid_returncodes=[0, 1])
@@ -805,6 +815,30 @@ class Partition(StorageDevice):
 
 	__repr__ = __str__
 
+	def resize(self, size: str | int | None = None, *, resize_filesystem: bool = True) -> None:
+		"""
+		Resize the partition and its file system, see PartitionTable.resize_partition.
+
+		The start and size of this object are updated, because the partition table updates its partition objects in place.
+
+		Parameters
+		----------
+		size : str | int, optional
+			The new size, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition is grown as far as possible.
+
+		resize_filesystem : bool, default: True
+			Whether to resize the file system together with the partition.
+		"""
+		self.partition_table.resize_partition(self.number, size, resize_filesystem=resize_filesystem)
+
+	def _update_from(self, other: Partition) -> None:
+		"""Take over the state of another object that represents the same partition, used when the partition table is read again."""
+		self.type = other.type
+		self.start = other.start
+		self.size = other.size
+		self.path = other.path
+
 	def _sfdisk_geometry(self) -> str:
 		"""The start and size of the partition as fields of an sfdisk script line, empty if not given."""
 		start = f",start={self.start_sector}" if self.start else ""
@@ -867,7 +901,9 @@ class MBRPartition(Partition):
 		if number < 1 or number > 64:
 			raise ValueError(f"Invalid partition number: {number}")
 		if number > 4:
-			logger.warning("Logical MBR partitions not supported")
+			logger.warning(
+				"MBR partition %d of '%s' is a logical partition, which is not fully supported", number, partition_table.device.dev
+			)
 		if not re.fullmatch(r"[0-9a-fA-F]{1,2}", type):
 			alias = PARTITION_TYPE_ALIASES.get(type)
 			if not alias:
@@ -875,6 +911,11 @@ class MBRPartition(Partition):
 			type = alias[PartitionTableType.MBR]
 		super().__init__(partition_table=partition_table, number=number, type=type, start=start, size=size, path=path)
 		self.bootable = bootable
+
+	def _update_from(self, other: Partition) -> None:
+		"""Take over the state of another object that represents the same partition."""
+		super()._update_from(other)
+		self.bootable = cast(MBRPartition, other).bootable
 
 	def _sfdisk_command(self) -> str:
 		"""Get the sfdisk script line that describes the partition."""
@@ -969,6 +1010,14 @@ class GPTPartition(Partition):
 		self.attrs = ""
 		self._set_attrs(attrs)
 
+	def _update_from(self, other: Partition) -> None:
+		"""Take over the state of another object that represents the same partition."""
+		super()._update_from(other)
+		other_partition = cast(GPTPartition, other)
+		self.name = other_partition.name
+		self.uuid = other_partition.uuid
+		self.attrs = other_partition.attrs
+
 	def _set_uuid(self, uuid: str | UUID | None) -> None:
 		"""Set the UUID in the object only, a new UUID is generated if none is given."""
 		if not uuid:
@@ -990,7 +1039,7 @@ class GPTPartition(Partition):
 		RuntimeError : If sfdisk fails.
 		"""
 		self._set_uuid(uuid)
-		logger.info("Setting %r uuid to %r", self, self.uuid)
+		logger.info("Setting uuid of %s to '%s'", self, self.uuid)
 		_run_command(["sfdisk", "--part-uuid", self.partition_table.device.dev, str(self.number), self.uuid])
 
 	@staticmethod
@@ -1023,7 +1072,7 @@ class GPTPartition(Partition):
 		RuntimeError : If sfdisk fails.
 		"""
 		self.type = self._parse_type(type)
-		logger.info("Setting %r type to %r", self, self.type)
+		logger.info("Setting type of %s to '%s'", self, self.type)
 		_run_command(["sfdisk", "--part-type", self.partition_table.device.dev, str(self.number), self.type])
 
 	def _set_name(self, name: str | None) -> None:
@@ -1044,7 +1093,7 @@ class GPTPartition(Partition):
 		RuntimeError : If sfdisk fails.
 		"""
 		self._set_name(name)
-		logger.info("Setting %r name to %r", self, self.name)
+		logger.info("Setting name of %s to '%s'", self, self.name)
 		_run_command(["sfdisk", "--part-label", self.partition_table.device.dev, str(self.number), self.name or ""])
 
 	def _set_attrs(self, attrs: str | None) -> None:
@@ -1054,24 +1103,6 @@ class GPTPartition(Partition):
 			if not GPT_ATTR_RE.match(item):
 				raise ValueError(f"Invalid GPT attribute {item!r}")
 		self.attrs = ",".join(items)
-
-	def resize(self, size: str | int | None = None, *, resize_filesystem: bool = True) -> None:
-		"""
-		Resize the partition and its file system, see GPTPartitionTable.resize_partition.
-
-		The start and size of this object are updated, because the partition table updates its partition objects in place.
-
-		Parameters
-		----------
-		size : str | int, optional
-			The new size, see StorageDevice.parse_size for the accepted formats.
-			If not given, the partition is grown as far as possible.
-
-		resize_filesystem : bool, default: True
-			Whether to resize the file system together with the partition.
-		"""
-		table = cast("GPTPartitionTable", self.partition_table)
-		table.resize_partition(self.number, size, resize_filesystem=resize_filesystem)
 
 	def set_attrs(self, attrs: str | None) -> None:
 		"""
@@ -1089,7 +1120,7 @@ class GPTPartition(Partition):
 		RuntimeError : If sfdisk fails.
 		"""
 		self._set_attrs(attrs)
-		logger.info("Setting %r attributes to %r", self, self.attrs)
+		logger.info("Setting attributes of %s to '%s'", self, self.attrs)
 		_run_command(["sfdisk", "--part-attrs", self.partition_table.device.dev, str(self.number), self.attrs])
 
 	def _sfdisk_command(self) -> str:
@@ -1222,7 +1253,7 @@ class PartitionTable[TPartition: "Partition"]:
 
 	def create(self) -> None:
 		"""Write a new, empty partition table to the device. Existing partitions are lost."""
-		logger.info("Creating partition table %s on %r", self, self.device.dev)
+		logger.info("Creating partition table %s on '%s'", self, self.device.dev)
 		self._set_label()
 
 	def read(self) -> None:
@@ -1247,7 +1278,7 @@ class PartitionTable[TPartition: "Partition"]:
 
 			partition = self.partition_type(self, number, **part)
 			if (existing := known.get(number)) and type(existing) is type(partition):
-				existing.__dict__.update(partition.__dict__)
+				existing._update_from(partition)
 				partition = existing
 			self._partitions[number] = partition  # type: ignore
 
@@ -1266,8 +1297,94 @@ class PartitionTable[TPartition: "Partition"]:
 		_run_command(["udevadm", "settle", "--timeout=30"])
 
 	def _next_partition_number(self) -> int:
-		"""The number following the highest number of the existing partitions."""
-		return max(self._partitions, default=0) + 1
+		"""The lowest number that no partition uses, because sfdisk fills free numbers first."""
+		return next(number for number in count(1) if number not in self._partitions)
+
+	def _create(self, number: int | None, **fields: Any) -> TPartition:
+		"""Create a partition on the device. If no number is given, the lowest unused number is used."""
+		partition = self.partition_type(self, number if number is not None else self._next_partition_number(), **fields)
+		return self._create_partition(cast(TPartition, partition))
+
+	def _last_usable_sector(self) -> int:
+		"""The last sector that a partition can use."""
+		if not self.device.size:
+			raise RuntimeError("Cannot determine the last usable sector")
+		return self.device.size // self.sector_size - 1
+
+	def _check_resizable(self, partition: TPartition) -> None:
+		"""Raise NotImplementedError if the partition cannot be resized."""
+
+	def _resized_partition(self, partition: TPartition, size_sectors: int) -> TPartition:
+		"""A partition with the properties of the given partition and a new size, the start is kept."""
+		raise NotImplementedError
+
+	def resize_partition(self, number: int, size: str | int | None = None, *, resize_filesystem: bool = True) -> TPartition:
+		"""
+		Resize a partition. The start of the partition is kept.
+
+		The file system is resized together with the partition. When shrinking, the file system is
+		shrunk first and the partition afterwards, when growing, the order is reversed, so no data is lost.
+		Only unmounted ext2/3/4 and NTFS file systems are supported.
+		The partition object is updated in place.
+
+		Parameters
+		----------
+		number : int
+			The number of the partition.
+
+		size : str | int, optional
+			The new size of the partition, see StorageDevice.parse_size for the accepted formats.
+			If not given, the partition is grown as far as possible, up to the next partition or the end of the disk.
+
+		resize_filesystem : bool, default: True
+			Whether to resize the file system together with the partition.
+			If False, only the partition is resized, which destroys data when shrinking a partition that contains a file system.
+			A partition without a recognized file system is always resized without it.
+
+		Returns
+		-------
+		TPartition : The resized partition.
+
+		Raises
+		------
+		ValueError : If the partition does not exist or the size is invalid or exceeds the available space.
+		NotImplementedError : If the partition or the file system on the partition cannot be resized.
+			Extended and logical MBR partitions are not supported.
+		RuntimeError : If the partition is mounted, or a command fails, for example because the file system is too full to shrink.
+		"""
+		self.read()
+		partition = self.get_partition(number)
+		self._check_resizable(partition)
+		sector_size = self.sector_size
+		start = partition.start_sector
+		current_size = partition.size_sectors
+
+		following = [p.start_sector for p in self._partitions.values() if p.start > partition.start]
+		max_end = min(following) - 1 if following else self._last_usable_sector()
+		max_size = max_end - start + 1
+
+		new_size = partition.parse_size(size) // sector_size
+		if not new_size:
+			new_size = max_size
+		elif new_size > max_size:
+			raise ValueError(f"Size {size!r} exceeds the available space of {max_size} sectors")
+		if new_size == current_size:
+			logger.info("%s already has a size of %d sectors", partition, new_size)
+			return partition
+
+		filesystem = resize_filesystem and partition._get_resizable_filesystem_type(allow_none=True) is not None
+
+		logger.info("Resizing %s from %d to %d sectors", partition, current_size, new_size)
+		if filesystem and new_size < current_size:
+			partition.resize_filesystem(new_size)
+
+		_run_command(["sfdisk", "-N", str(number), self.device.dev], input=self._resized_partition(partition, new_size)._sfdisk_command())
+		self.read()
+		self._refresh_kernel_partitions()
+
+		if filesystem and new_size > current_size:
+			self.get_partition(number).resize_filesystem()
+		return self.get_partition(number)
 
 	def _create_partition(self, partition: TPartition) -> TPartition:
 		"""Write the partition to the device and return it as read back from the device."""
@@ -1275,7 +1392,9 @@ class PartitionTable[TPartition: "Partition"]:
 		_run_command(["sfdisk", "-N", str(partition.number), self.device.dev], input=partition._sfdisk_command())
 		self.read()
 		self._refresh_kernel_partitions(block_device_only=False)
-		created_partition = self._partitions[partition.number]
+		created_partition = self._partitions.get(partition.number)
+		if created_partition is None:
+			raise RuntimeError(f"Partition {partition.number} was not created, partition numbers cannot skip unused numbers")
 		if not created_partition.path.exists() or not created_partition.path.is_block_device():
 			raise RuntimeError(f"Partition path {created_partition.path} does not exist or is not a block device")
 		return created_partition
@@ -1377,7 +1496,8 @@ class MBRPartitionTable(PartitionTable):
 			The type of the partition, a hex value like "83" or an alias like "linux".
 
 		number : int, optional
-			The number of the partition. If not given, the number following the last partition is used.
+			The number of the partition. If not given, the lowest unused number is used.
+			sfdisk cannot skip unused numbers, so a number must not be greater than the lowest unused number.
 
 		start : str | int, optional
 			The start of the partition, see StorageDevice.parse_size for the accepted formats.
@@ -1399,15 +1519,7 @@ class MBRPartitionTable(PartitionTable):
 		ValueError : If an argument is invalid.
 		RuntimeError : If sfdisk fails or the partition device does not exist afterwards.
 		"""
-		part = MBRPartition(
-			partition_table=self,
-			number=number if number is not None else self._next_partition_number(),
-			type=type,
-			start=start,
-			size=size,
-			bootable=bootable,
-		)
-		return self._create_partition(part)
+		return self._create(number, type=type, start=start, size=size, bootable=bootable)
 
 	def get_partition(self, number: int) -> MBRPartition:
 		"""
@@ -1427,6 +1539,17 @@ class MBRPartitionTable(PartitionTable):
 		ValueError : If the partition does not exist.
 		"""
 		return super().get_partition(number)
+
+	def _check_resizable(self, partition: MBRPartition) -> None:
+		"""Raise NotImplementedError for extended and logical partitions."""
+		if partition.number > 4 or _is_extended_mbr_type(partition.type):
+			raise NotImplementedError(f"Resizing of extended and logical partitions is not supported, got {partition}")
+
+	def _resized_partition(self, partition: MBRPartition, size_sectors: int) -> MBRPartition:
+		"""A partition with the properties of the given partition and a new size, the start is kept."""
+		return MBRPartition(
+			self, partition.number, type=partition.type, start=partition.start_sector, size=size_sectors, bootable=partition.bootable
+		)
 
 	def write_boot_record(self, type: str | None = None) -> None:
 		"""
@@ -1474,6 +1597,7 @@ class MBRPartitionTable(PartitionTable):
 		gpt_partitions: list[GPTPartition] = []
 		for part in mbr_partitions:
 			if _is_extended_mbr_type(part.type):
+				logger.debug("Dropping extended partition %s while converting to GPT", part)
 				continue
 			gpt_partitions.append(
 				GPTPartition(
@@ -1505,7 +1629,7 @@ class MBRPartitionTable(PartitionTable):
 		else:
 			first_lba = ""
 
-		logger.info("Converting MBR partition table on %r to GPT with %d partitions", device.dev, len(gpt_partitions))
+		logger.info("Converting MBR partition table on '%s' to GPT with %d partitions", device.dev, len(gpt_partitions))
 		script = f"label: gpt\nlabel-id: {gpt.str_id}\n{first_lba}unit: sectors\n\n"
 		script += "".join(part._sfdisk_command() for part in gpt_partitions)
 		_run_command(["sfdisk", device.dev], input=script)
@@ -1561,7 +1685,8 @@ class GPTPartitionTable(PartitionTable):
 			The type of the partition, a UUID or an alias like "linux", "swap" or "uefi".
 
 		number : int, optional
-			The number of the partition. If not given, the number following the last partition is used.
+			The number of the partition. If not given, the lowest unused number is used.
+			sfdisk cannot skip unused numbers, so a number must not be greater than the lowest unused number.
 
 		start : str | int, optional
 			The start of the partition, see StorageDevice.parse_size for the accepted formats.
@@ -1586,16 +1711,7 @@ class GPTPartitionTable(PartitionTable):
 		ValueError : If an argument is invalid.
 		RuntimeError : If sfdisk fails or the partition device does not exist afterwards.
 		"""
-		part = GPTPartition(
-			partition_table=self,
-			number=number if number is not None else self._next_partition_number(),
-			type=type,
-			start=start,
-			size=size,
-			name=name,
-			uuid=uuid,
-		)
-		return self._create_partition(part)
+		return self._create(number, type=type, start=start, size=size, name=name, uuid=uuid)
 
 	def get_partition(self, number: int) -> GPTPartition:
 		"""
@@ -1616,77 +1732,23 @@ class GPTPartitionTable(PartitionTable):
 		"""
 		return super().get_partition(number)
 
-	def resize_partition(self, number: int, size: str | int | None = None, *, resize_filesystem: bool = True) -> GPTPartition:
-		"""
-		Resize a partition. The start of the partition is kept.
-
-		The file system is resized together with the partition. When shrinking, the file system is
-		shrunk first and the partition afterwards, when growing, the order is reversed, so no data is lost.
-		Only unmounted ext2/3/4 and NTFS file systems are supported.
-		The partition object is updated in place.
-
-		Parameters
-		----------
-		number : int
-			The number of the partition.
-
-		size : str | int, optional
-			The new size of the partition, see StorageDevice.parse_size for the accepted formats.
-			If not given, the partition is grown as far as possible, up to the next partition or the end of the disk.
-
-		resize_filesystem : bool, default: True
-			Whether to resize the file system together with the partition.
-			If False, only the partition is resized, which destroys data when shrinking a partition that contains a file system.
-			A partition without a recognized file system is always resized without it.
-
-		Returns
-		-------
-		GPTPartition : The resized partition.
-
-		Raises
-		------
-		ValueError : If the partition does not exist or the size is invalid or exceeds the available space.
-		NotImplementedError : If the file system on the partition cannot be resized.
-		RuntimeError : If the partition is mounted, or a command fails, for example because the file system is too full to shrink.
-		"""
-		self.read()
-		partition = self.get_partition(number)
-		sector_size = self.sector_size
-		start = partition.start_sector
-		current_size = partition.size_sectors
-
-		following = [p.start_sector for p in self._partitions.values() if p.start > partition.start]
-		if following:
-			max_end = min(following) - 1
-		elif self.last_lba is not None:
-			max_end = self.last_lba
-		elif self.device.size:
-			max_end = self.device.size // sector_size - GPT_BACKUP_SECTORS - 1
-		else:
+	def _last_usable_sector(self) -> int:
+		"""The last sector that a partition can use, the sectors of the backup GPT are excluded."""
+		if self.last_lba is not None:
+			return self.last_lba
+		if not self.device.size:
 			raise RuntimeError("Cannot determine the last usable sector")
-		max_size = max_end - start + 1
+		return self.device.size // self.sector_size - GPT_BACKUP_SECTORS - 1
 
-		new_size = partition.parse_size(size) // sector_size
-		if not new_size:
-			new_size = max_size
-		elif new_size > max_size:
-			raise ValueError(f"Size {size!r} exceeds the available space of {max_size} sectors")
-		if new_size == current_size:
-			return partition
-
-		filesystem = resize_filesystem and partition._get_resizable_filesystem_type(allow_none=True) is not None
-
-		logger.info("Resizing %s from %d to %d sectors", partition, current_size, new_size)
-		if filesystem and new_size < current_size:
-			partition.resize_filesystem(new_size)
-
-		new_partition = GPTPartition(
-			self, number, type=partition.type, start=start, size=new_size, name=partition.name, uuid=partition.uuid, attrs=partition.attrs
+	def _resized_partition(self, partition: GPTPartition, size_sectors: int) -> GPTPartition:
+		"""A partition with the properties of the given partition and a new size, the start is kept."""
+		return GPTPartition(
+			self,
+			partition.number,
+			type=partition.type,
+			start=partition.start_sector,
+			size=size_sectors,
+			name=partition.name,
+			uuid=partition.uuid,
+			attrs=partition.attrs,
 		)
-		_run_command(["sfdisk", "-N", str(number), self.device.dev], input=new_partition._sfdisk_command())
-		self.read()
-		self._refresh_kernel_partitions()
-
-		if filesystem and new_size > current_size:
-			self.get_partition(number).resize_filesystem()
-		return self.get_partition(number)

@@ -5,15 +5,20 @@
 
 """
 storage tests
+
+Most tests use sfdisk on image files or record the commands that would be run.
+Tests with the fixture loop_device run real commands on loop devices and need root permissions.
 """
 
 import errno
+import fcntl
+import json
 import os
 import platform
 import re
+import subprocess
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
-from unittest.mock import Mock, call
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,7 +29,6 @@ from opsi.testing.helper import log_stream
 if platform.system() != "Linux":
 	pytest.skip("storage tests are only relevant on Linux", allow_module_level=True)
 
-import opsi.system.storage._storage as storage_module
 from opsi.system.storage import (
 	GPTPartition,
 	GPTPartitionTable,
@@ -32,113 +36,56 @@ from opsi.system.storage import (
 	MBRPartitionTable,
 	Partition,
 	PartitionTable,
+	PartitionTableType,
 	StorageDevice,
 	get_disks,
 )
-from opsi.system.storage._storage import PartitionTableType, _run_command
+from tests.system.storage.conftest import CommandRecorder
+
+MIB = 1024**2
+LINUX_GPT_TYPE = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+MS_BASIC_DATA_GPT_TYPE = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+SWAP_GPT_TYPE = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"
+
+GPT_IMAGE_SCRIPT = (
+	"label: gpt\nunit: sectors\n\n"
+	'start=2048, size=20480, type=L, name="data", uuid=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, attrs="LegacyBIOSBootable"\n'
+	"start=40960, size=10240, type=L\n"
+)
+MBR_IMAGE_SCRIPT = (
+	"label: dos\nunit: sectors\n\n"
+	"start=2048, size=20480, type=83, bootable\n"
+	"start=40960, size=10240, type=83\n"
+	"start=61440, size=30000, type=5\n"
+	"start=61504, size=10000, type=83\n"
+)
 
 
-@pytest.mark.parametrize("table_class", [GPTPartitionTable, MBRPartitionTable])
-@pytest.mark.parametrize("result", ["success", "sfdisk", "read", "partprobe", "udevadm", "missing", "not_block"])
-def test_create_partition_device_ready(
-	monkeypatch: pytest.MonkeyPatch, table_class: type[GPTPartitionTable | MBRPartitionTable], result: str
-) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", lambda self: None)
-	table = table_class(StorageDevice("/dev/testdisk"))
-	if isinstance(table, GPTPartitionTable):
-		requested = GPTPartition(partition_table=table, number=1, type="linux")
-		created = GPTPartition(partition_table=table, number=1, type="linux")
-	else:
-		requested = MBRPartition(partition_table=table, number=1, type="linux")
-		created = MBRPartition(partition_table=table, number=1, type="linux")
-	created.path = Mock(spec=Path)
-	created.path.exists.return_value = result != "missing"
-	created.path.is_block_device.return_value = result != "not_block"
-	operations = Mock()
-
-	def run_command(command: list[str], input: str | None = None) -> str:
-		if command[0] == result:
-			raise RuntimeError(f"{result} failed")
-		return ""
-
-	def read() -> None:
-		if result == "read":
-			raise RuntimeError("read failed")
-		if isinstance(table, GPTPartitionTable):
-			assert isinstance(created, GPTPartition)
-			table._partitions = {1: created}
-		else:
-			assert isinstance(created, MBRPartition)
-			table._partitions = {1: created}
-
-	operations.attach_mock(Mock(side_effect=run_command), "command")
-	operations.attach_mock(Mock(side_effect=read), "read")
-	operations.attach_mock(created.path.exists, "exists")
-	operations.attach_mock(created.path.is_block_device, "is_block_device")
-	monkeypatch.setattr(storage_module, "_run_command", operations.command)
-	monkeypatch.setattr(table, "read", operations.read)
-
-	if result == "success":
-		assert table._create_partition(requested) is created
-	else:
-		message = "does not exist or is not a block device" if result in ("missing", "not_block") else f"{result} failed"
-		with pytest.raises(RuntimeError, match=message):
-			table._create_partition(requested)
-
-	expected_calls = [
-		call.command(["sfdisk", "-N", "1", "/dev/testdisk"], input=requested._sfdisk_command()),
-		call.read(),
-		call.command(["partprobe", "/dev/testdisk"]),
-		call.command(["udevadm", "settle", "--timeout=30"]),
-		call.exists(),
-		call.is_block_device(),
-	]
-	call_count = {"sfdisk": 1, "read": 2, "partprobe": 3, "udevadm": 4, "missing": 5}.get(result, 6)
-	assert operations.mock_calls == expected_calls[:call_count]
+def run(command: list[str], input: str | None = None) -> str:
+	"""Run a command and return its output."""
+	proc = subprocess.run(command, input=input, capture_output=True, text=True, check=True, env={**os.environ, "LC_ALL": "C"})
+	return proc.stderr + proc.stdout
 
 
-@pytest.mark.storage_utils
-def test_get_disks() -> None:
-	for disk in get_disks():
-		assert isinstance(disk, StorageDevice)
-		assert disk.path
-		assert disk.size
-		# assert disk.model
-		# assert disk.serial
-		print(disk)
-		print(disk.partition_table)
+def create_image(path: Path, script: str, size_mib: int = 50) -> StorageDevice:
+	"""Create an image file with a partition table from an sfdisk script."""
+	with path.open("wb") as file:
+		file.truncate(size_mib * MIB)
+	run(["sfdisk", str(path)], input=script)
+	return StorageDevice(path)
 
 
-def test_process_offset() -> None:
-	device = StorageDevice(path="/tmp/none")
-	device.size = 100 * 1024**3  # 100 GiB
-	table = GPTPartitionTable(device)
+def get_table[T: PartitionTable](device: StorageDevice, table_type: type[T]) -> T:
+	assert isinstance(device.partition_table, table_type)
+	return device.partition_table
 
-	part = GPTPartition(partition_table=table, number=1, start=1, size=1, type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	assert part.start == 512
-	assert part.size == 512
 
-	part = GPTPartition(partition_table=table, number=1, start="2MiB", size="2MIb", type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	assert part.start == 2097152
-	assert part.start % 2048 == 0
-	assert part.size == 2097152
-	assert part.size % 2048 == 0
+def sfdisk_json(label: str, partitions: list[dict], table_id: str = "A0000000-0000-0000-0000-00000000000F") -> str:
+	"""Output of sfdisk --json."""
+	return json.dumps({"partitiontable": {"label": label, "id": table_id, "partitions": partitions}})
 
-	part = GPTPartition(partition_table=table, number=1, start="3MB", size="3GB", type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	assert part.start == 2097152
-	assert part.start % 2048 == 0
-	assert part.size == 2999975936
-	assert part.size % 2048 == 0
 
-	part = GPTPartition(partition_table=table, number=1, start="10%", size="50%", type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	assert part.start == 10737418240
-	assert part.start % 2048 == 0
-	assert part.size == 53687091200
-	assert part.size % 2048 == 0
-
-	part = GPTPartition(partition_table=table, number=1, start=None, size=None, type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	assert part.start == 0
-	assert part.size == 0
+# --- Sizes and offsets
 
 
 @pytest.mark.parametrize("sector_size", [512, 4096])
@@ -148,42 +95,42 @@ def test_process_offset() -> None:
 		(None, 0),
 		("", 0),
 		("-", 0),
-		(1, 1),
-		("2048", 2048),
-		("4KiB", 4096),
 		("4096B", 4096),
-		("10MiB", 10 * 1024**2),
-		("10 MiB", 10 * 1024**2),
-		("10mib", 10 * 1024**2),
+		("4KiB", 4096),
+		("10MiB", 10 * MIB),
+		("10 MiB", 10 * MIB),
+		("10mib", 10 * MIB),
 		("1.5GiB", 1610612736),
-		("1M", 1024**2),
-		("1MB", 1024**2),
-		("10M", 9 * 1024**2),
-		("10MB", 9 * 1024**2),
-		("10m", 9 * 1024**2),
-		("1GB", 953 * 1024**2),
-		("1.5 GB", 1430 * 1024**2),
+		("1M", MIB),
+		("1MB", MIB),
+		("10M", 9 * MIB),
+		("10MB", 9 * MIB),
+		("10m", 9 * MIB),
+		("1GB", 953 * MIB),
+		("1.5 GB", 1430 * MIB),
 		("50%", 50 * 1024**3),
-		("12.5%", 12800 * 1024**2),
+		("12.5%", 12800 * MIB),
 		("100%", 100 * 1024**3),
 	],
 )
-def test_parse_size_converts_units_to_bytes(
-	monkeypatch: pytest.MonkeyPatch, sector_size: int, value: str | int | None, expected: int
+def test_parse_size_converts_value_to_bytes(
+	disk_file: StorageDevice, set_sector_size: Callable[[int], None], sector_size: int, value: str | None, expected: int
 ) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: sector_size)
-	device = StorageDevice(path="/dev/test")
-	device.size = 100 * 1024**3
-	table = GPTPartitionTable(device)
-	table.sector_size = sector_size
-	partition = GPTPartition(table, 1, type="linux")
+	set_sector_size(sector_size)
+	partition = GPTPartition(GPTPartitionTable(disk_file), 1, type="linux")
 
-	# Sectors depend on the sector size
-	if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
-		expected = int(value) * sector_size
-	assert device.parse_size(value) == expected
+	assert disk_file.parse_size(value) == expected
 	assert partition.parse_size(value) == expected
+
+
+@pytest.mark.parametrize("sector_size", [512, 4096])
+@pytest.mark.parametrize("value", [1, "1", "2048", 2048])
+def test_parse_size_treats_numbers_as_sectors(
+	disk_file: StorageDevice, set_sector_size: Callable[[int], None], sector_size: int, value: int | str
+) -> None:
+	set_sector_size(sector_size)
+
+	assert disk_file.parse_size(value) == int(value) * sector_size
 
 
 @pytest.mark.parametrize(
@@ -208,982 +155,900 @@ def test_parse_size_converts_units_to_bytes(
 		("3X", "expected a number"),
 	],
 )
-def test_parse_size_raises_on_invalid_value(monkeypatch: pytest.MonkeyPatch, value: str | int, message: str) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 4096)
-	device = StorageDevice(path="/dev/test")
-	device.size = 100 * 1024**3
+def test_parse_size_raises_on_invalid_value(
+	disk_file: StorageDevice, set_sector_size: Callable[[int], None], value: str | int, message: str
+) -> None:
+	set_sector_size(4096)
 
 	with pytest.raises(ValueError, match=message):
-		device.parse_size(value)
+		disk_file.parse_size(value)
 
 
-def test_parse_size_raises_on_percentage_without_device_size(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 512)
+def test_parse_size_raises_on_percentage_if_device_size_is_unknown(disk_file: StorageDevice) -> None:
+	disk_file.size = 0
 
 	with pytest.raises(ValueError, match="known size of the device"):
-		StorageDevice(path="/dev/test").parse_size("10%")
+		disk_file.parse_size("10%")
 
 
+@pytest.mark.storage_utils
 @pytest.mark.parametrize("value", ["10MiB", "10MB", "10M", "20480", 20480, "30%"])
-def test_functions_accept_the_same_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | int) -> None:
-	table = _create_gpt_image(tmp_path / "dev")
-	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: None)
+def test_functions_accept_the_same_size_formats(tmp_path: Path, fake_commands: CommandRecorder, value: str | int) -> None:
+	fake_commands.passthrough = {"sfdisk"}
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
 	expected = table.get_partition(1).parse_size(value)
+	fake_commands.outputs["blkid"] = "ext4\n"
 
-	assert GPTPartition(table, 3, type="linux", start=value, size=value).size == expected
-	assert GPTPartition(table, 3, type="linux", start=value, size=value).start == expected
-	assert table.resize_partition(1, value).size == expected
+	created = GPTPartition(table, 3, type="linux", start=value, size=value)
+	table.resize_partition(1, value)
+	table.get_partition(2).resize_filesystem(value)
 
-
-@pytest.mark.storage_utils
-def test_storage_device_info(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-	device_path.write_bytes(bytearray(4096))
-	device = StorageDevice(path=device_path)
-	assert device.size == 4096
-	assert device.model is None
+	assert (created.start, created.size) == (expected, expected)
+	assert table.get_partition(1).size == expected
+	assert [c for c in fake_commands.commands if c[0] == "resize2fs"][-1][2] == f"{expected // 512}s"
 
 
-@pytest.mark.storage_utils
-def test_wipe_metadata(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-	mib = 1024**2
-	device_path.write_bytes(b"x" * (4 * mib))
-	device = StorageDevice(path=device_path)
-	device.wipe_metadata()
-	assert device_path.read_bytes() == (b"\0" * mib) + (b"x" * 2 * mib) + (b"\0" * mib)
-
-	device_path.write_bytes(b"x" * 2048)
-	device.wipe_metadata()
-	assert device_path.read_bytes() == b"\0" * 2048
+# --- Storage device
 
 
-@pytest.mark.storage_utils
-def test_set_ids(loop_device: Callable[[int], StorageDevice]) -> None:  # pylint: disable=too-many-statements
-	device = loop_device(1)
-
-	# GPT
-	partition_table: PartitionTable = device.create_partition_table("GPT")
-	assert partition_table.id
-	assert isinstance(partition_table.id, str)
-	assert UUID(partition_table.id)
-
-	gpt_id = partition_table.id
-	partition_table.read()
-
-	assert gpt_id == partition_table.id
-	new_gpt_id = uuid4()
-	partition_table.set_id(new_gpt_id)
-	assert partition_table.id == str(new_gpt_id)
-	assert partition_table.str_id == str(new_gpt_id)
-
-	gpt_id = partition_table.id
-	partition_table.read()
-	assert partition_table.id == str(new_gpt_id)
-
-	partition_table = device.create_partition_table("GPT", "a0000000-0000-0000-0000-00000000000f")
-	assert partition_table.id == "a0000000-0000-0000-0000-00000000000f"
-	partition_table.read()
-	assert partition_table.id == "a0000000-0000-0000-0000-00000000000f"
-
-	partition_table.create_partition(type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", number=1)
-	partition_table.read()
-	part = partition_table.get_partition(1)
-	assert part.uuid
-	assert isinstance(part.uuid, str)
-	assert UUID(part.uuid)
-	assert part.type == "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
-
-	part.set_uuid("10000000-0000-0000-0000-000000000001")
-	assert part.uuid == "10000000-0000-0000-0000-000000000001"
-	partition_table.read()
-	part = partition_table.get_partition(1)
-	assert part.uuid == "10000000-0000-0000-0000-000000000001"
-
-	part.set_type(None)
-	assert part.type == "00000000-0000-0000-0000-000000000000"
-	partition_table.read()
-	part = partition_table.get_partition(1)
-	assert part.type == "00000000-0000-0000-0000-000000000000"
-
-	part.set_type("56e49a75-462a-4ed8-bc43-28221e9a8aee")
-	assert part.type == "56e49a75-462a-4ed8-bc43-28221e9a8aee"
-	partition_table.read()
-	part = partition_table.get_partition(1)
-	assert part.type == "56e49a75-462a-4ed8-bc43-28221e9a8aee"
-
-	part.set_type("linux")
-	assert part.type == "0fc63daf-8483-4772-8e79-3d69d8477de4"
-	partition_table.read()
-	part = partition_table.get_partition(1)
-	assert part.type == "0fc63daf-8483-4772-8e79-3d69d8477de4"
-
-	# MBR
-	partition_table = device.create_partition_table("MBR")
-	assert partition_table.id
-	assert isinstance(partition_table.id, int)
-
-	mbr_id = partition_table.id
-	partition_table.read()
-
-	assert mbr_id == partition_table.id
-	new_mbr_id = int("aabbccdd", 16)
-	partition_table.set_id(new_mbr_id)
-	assert partition_table.id == new_mbr_id
-	assert partition_table.str_id == "0xaabbccdd"
-
-	mbr_id = partition_table.id
-	partition_table.read()
-	assert partition_table.id == new_mbr_id
-
-	partition_table = device.create_partition_table("MBR", "0xb0")
-	assert partition_table.str_id == "0x000000b0"
-	partition_table.read()
-	assert partition_table.str_id == "0x000000b0"
-
-
-@pytest.mark.storage_utils
-def test_create_and_read_partition_table(loop_device: Callable[[int], StorageDevice]) -> None:  # pylint: disable=too-many-statements
-	device = loop_device(50)
-
-	# GPT
-	partition_table: PartitionTable = device.create_partition_table("GPT")
-	assert isinstance(partition_table, GPTPartitionTable)
-	assert isinstance(partition_table.id, str)
-	assert UUID(partition_table.id)
-	gpt_id = partition_table.id
-
-	partition_table.create_partition(type="uefi", start="1M", size="10M")
-	partition_table.create_partition(type="00000000-0000-0000-0000-000000000002", start="11M", size="11M", name="part 2")
-	partition_table.create_partition(type="00000000-0000-0000-0000-000000000003", start="22M", size="12M")
-	partition_table.create_partition(type="00000000-0000-0000-0000-000000000004", start="34M", size="1M")
-	partition_table.create_partition(type="00000000-0000-0000-0000-000000000005", start="49M", uuid="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-	print(partition_table.partitions)
-
-	assert partition_table.get_partition(1).type == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
-	assert partition_table.get_partition(1).number == 1
-	assert partition_table.get_partition(1).start == 1048576
-	assert partition_table.get_partition(1).size == 9437184
-	assert partition_table.get_partition(1).uuid
-	assert isinstance(partition_table.get_partition(1).uuid, str)
-	assert UUID(partition_table.get_partition(1).uuid)
-	assert partition_table.get_partition(2).name == "part 2"
-	assert partition_table.get_partition(3).number == 3
-	assert partition_table.get_partition(3).start == 20971520
-	assert partition_table.get_partition(3).size == 11534336
-	assert partition_table.get_partition(5).number == 5
-	assert partition_table.get_partition(5).start == 48234496
-	assert partition_table.get_partition(5).size == 3145728
-	assert partition_table.get_partition(5).uuid == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-
-	device = StorageDevice(path=device.dev)
-	partition_table = device.read_partition_table()
-	assert isinstance(partition_table, GPTPartitionTable)
-	assert gpt_id == partition_table.id
-
-	assert partition_table.get_partition(5).uuid == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	partition_table.delete_partition(3)
-	with pytest.raises(ValueError, match="Partition 3 does not exist"):
-		partition_table.get_partition(3)
-
-	partition_table.create_partition(number=3, type="00000000-0000-0000-0000-000000000003", start="22M", size="12M")
-	assert partition_table.get_partition(3).number == 3
-	assert partition_table.get_partition(3).start == 20971520
-	assert partition_table.get_partition(3).size == 11534336
-
-	# MBR
-	device = StorageDevice(path=device.dev)
-	partition_table = device.create_partition_table("MBR")
-	assert isinstance(partition_table, MBRPartitionTable)
-	assert isinstance(partition_table.id, int)
-	mbr_id = partition_table.id
-
-	partition_table.create_partition(type="linux", start="1M", size="10M", bootable=True)
-	partition_table.create_partition(type="a2", start="11M", size="11M")
-	partition_table.create_partition(type="a3", start="22M", size="12M")
-	partition_table.create_partition(type="a4", start="34M")
-	print(partition_table.partitions)
-
-	assert partition_table.get_partition(1).type == "83"
-	assert partition_table.get_partition(1).number == 1
-	assert partition_table.get_partition(1).start == 1048576
-	assert partition_table.get_partition(1).size == 9437184
-	assert partition_table.get_partition(2).number == 2
-	assert partition_table.get_partition(2).start == 10485760
-	assert partition_table.get_partition(2).size == 10485760
-	assert partition_table.get_partition(3).number == 3
-	assert partition_table.get_partition(3).start == 20971520
-	assert partition_table.get_partition(3).size == 11534336
-	assert partition_table.get_partition(4).number == 4
-	assert partition_table.get_partition(4).start == 33554432
-	assert partition_table.get_partition(4).size == 18874368
-
-	device = StorageDevice(path=device.dev)
-	partition_table = device.read_partition_table()
-	assert isinstance(partition_table, MBRPartitionTable)
-	assert mbr_id == partition_table.id
-	assert partition_table.get_partition(1).start == 1048576
-	assert partition_table.get_partition(4).size == 18874368
-
-	parts = partition_table.partitions
-	assert len(parts) == 4
-	partition_table.delete_partition(3)
-	parts = partition_table.partitions
-	assert len(parts) == 3
-	with pytest.raises(ValueError, match="Partition 3 does not exist"):
-		partition_table.get_partition(3)
-
-	partition_table.create_partition(number=3, type="a3", start="22M", size="12M")
-	assert partition_table.get_partition(3).number == 3
-	assert partition_table.get_partition(3).start == 20971520
-	assert partition_table.get_partition(3).size == 11534336
-
-	parts = partition_table.partitions
-	assert len(parts) == 4
-
-
-@pytest.mark.storage_utils
-def test_create_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
-	device = loop_device(10)
-	table = device.create_partition_table("GPT")
-	partition = table.create_partition(type="ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
-	partition.create_filesystem("ntfs", "test label")
-	out = _run_command(["ntfslabel", partition.dev])
-	assert out.strip() == "test label"
-
-
-@pytest.mark.storage_utils
-def test_create_boot_record(loop_device: Callable[[int], StorageDevice]) -> None:
-	device = loop_device(10)
-
-	table = device.create_partition_table(PartitionTableType.MBR)
-	partition = table.create_partition(type="07")
-	partition.create_filesystem("ntfs")
-	table.write_boot_record()
-	partition.write_boot_record()
-	table.write_boot_record("mbr")
-	partition.write_boot_record("ntfs")
-
-	table = device.create_partition_table("MBR")
-	partition = table.create_partition(type="0c")
-	partition.create_filesystem("fat32")
-	table.write_boot_record()
-	partition.write_boot_record()
-	table.write_boot_record("mbrdos")
-	partition.write_boot_record("fat16")
-
-
-def test_abs_path_win_path() -> None:
-	device = StorageDevice(path="/not/existent")
-
-	mount_point = "/mnt/win"
-	windows_drive = "c"
-	device.set_mount_point(mount_point)
-	device.set_windows_drive(windows_drive)
-
-	path: Path | PureWindowsPath = device.abs_path("windows/system32")
-	assert isinstance(path, Path)
-	assert str(path) == f"{mount_point}/windows/system32"
-	path = device.abs_path("/windows/system32")
-	assert str(path) == f"{mount_point}/windows/system32"
-
-	path = device.win_path("windows/system32")
-	assert isinstance(path, PureWindowsPath)
-	assert str(path) == f"{windows_drive}:\\windows\\system32"
-	path = device.win_path("/windows/system32")
-	assert str(path) == f"{windows_drive}:\\windows\\system32"
-
-
-def _noop_get_info(self: StorageDevice) -> None:
-	return None
-
-
-def test_get_block_devices_and_get_disks_filter_non_disk_entries(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(storage_module, "_run_command", lambda command: '{"blockdevices": [{"name": "/dev/testdisk", "type": "disk"}]}')
-	assert storage_module._get_block_devices() == [{"name": "/dev/testdisk", "type": "disk"}]
-
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	monkeypatch.setattr(
-		storage_module,
-		"_get_block_devices",
-		lambda: [
-			{"name": "/dev/testdisk", "type": "disk"},
-			{"name": "/dev/testdisk1", "type": "part"},
-			{"name": "/dev/sdb", "type": "disk"},
-		],
+def test_get_disks_returns_only_devices_of_type_disk(fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["lsblk"] = json.dumps(
+		{
+			"blockdevices": [
+				{"name": "/dev/testdisk", "type": "disk", "size": 2048, "model": "model-x", "serial": "serial-y"},
+				{"name": "/dev/testdisk1", "type": "part"},
+				{"name": "/dev/testloop", "type": "loop"},
+				{"name": "/dev/sdb", "type": "disk"},
+			]
+		}
 	)
+	fake_commands.failures["sfdisk"] = "no partition table"
 
 	disks = get_disks()
 
 	assert [disk.dev for disk in disks] == ["/dev/testdisk", "/dev/sdb"]
+	assert (disks[0].size, disks[0].model, disks[0].serial) == (2048, "model-x", "serial-y")
+	assert str(disks[0]) == "StorageDevice(path=/dev/testdisk, size=2048, model='model-x', serial='serial-y')"
 
 
-def test_storage_device_populates_block_device_info_and_ignores_runtime_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-	def fake_read_partition_table(self: StorageDevice) -> None:
-		raise RuntimeError("failed to read")
+@pytest.mark.storage_utils
+def test_storage_device_reads_size_of_image_file(tmp_path: Path) -> None:
+	path = tmp_path / "disk.img"
+	path.write_bytes(bytearray(4096))
 
-	monkeypatch.setattr(
-		storage_module,
-		"_get_block_devices",
-		lambda: [{"name": "/dev/test0", "size": 2048, "model": "model-x", "serial": "serial-y"}],
-	)
-	monkeypatch.setattr(StorageDevice, "read_partition_table", fake_read_partition_table)
+	device = StorageDevice(path)
 
-	device = StorageDevice(path="/dev/test0")
-
-	assert device.dev == "/dev/test0"
-	assert device.size == 2048
-	assert device.model == "model-x"
-	assert device.serial == "serial-y"
-	assert str(device) == "StorageDevice(path=/dev/test0, size=2048, model='model-x', serial='serial-y')"
+	assert device.size == 4096
+	assert device.model is None
+	assert device.partition_table is None
 
 
-def test_storage_device_file_metadata_mounting_and_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-	device_path = tmp_path / "device.img"
-	device_path.write_bytes(b"x" * 2048)
-	device = StorageDevice(path=device_path)
+def test_wipe_metadata_overwrites_first_and_last_mib(tmp_path: Path) -> None:
+	path = tmp_path / "disk.img"
+	path.write_bytes(b"x" * (4 * MIB))
 
-	assert device.size == 2048
-	device.wipe_metadata()
-	assert device_path.read_bytes() == b"\0" * 2048
+	StorageDevice(path, load_info=False).wipe_metadata()
 
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	mounted_device = StorageDevice(path="/dev/test1")
-	commands: list[list[str]] = []
+	assert path.read_bytes() == (b"\0" * MIB) + (b"x" * 2 * MIB) + (b"\0" * MIB)
 
-	def fake_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append(command)
-		return ""
 
-	monkeypatch.setattr(storage_module, "_run_command", fake_run_command)
+def test_wipe_metadata_overwrites_small_device_completely(tmp_path: Path) -> None:
+	path = tmp_path / "disk.img"
+	path.write_bytes(b"x" * 2048)
 
-	with pytest.raises(RuntimeError, match="mount_point not defined"):
-		mounted_device.mount()
-	with pytest.raises(RuntimeError, match="Not mounted"):
-		mounted_device.umount()
-	with pytest.raises(ValueError, match="mount_point not set"):
-		mounted_device.abs_path("file")
-	with pytest.raises(ValueError, match="windows_drive not set"):
-		mounted_device.win_path("file")
+	StorageDevice(path, load_info=False).wipe_metadata()
 
+	assert path.read_bytes() == b"\0" * 2048
+
+
+def test_mount_and_umount_run_commands_and_create_mount_point(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
 	mount_point = tmp_path / "mnt"
-	mounted_device.mount(mount_point)
-	mounted_device.set_windows_drive("D")
+
+	device.mount(mount_point)
+	device.umount()
 
 	assert mount_point.is_dir()
-	assert commands[0] == ["mount", "/dev/test1", str(mount_point)]
-	assert mounted_device.abs_path(None) == mount_point
-	assert mounted_device.abs_path("etc/hosts") == mount_point / "etc/hosts"
-	assert mounted_device.abs_path("/etc/hosts") == mount_point / "etc/hosts"
-	assert mounted_device.win_path(None) == PureWindowsPath("d:/")
-	assert mounted_device.win_path("windows/system32") == PureWindowsPath("d:/windows/system32")
-	assert mounted_device.win_path(mount_point / "windows/system32") == PureWindowsPath("d:/windows/system32")
-
-	mounted_device.umount()
-	assert commands[1] == ["umount", str(mount_point)]
+	assert fake_commands.commands == [["mount", "/dev/testdisk1", str(mount_point)], ["umount", str(mount_point)]]
 
 
-def test_create_partition_table_and_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test2")
-	created: list[str] = []
-	read: list[str] = []
-	commands: list[list[str]] = []
+def test_mount_point_and_windows_drive_are_required_for_paths() -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
 
-	def fake_create(self: PartitionTable) -> None:
-		created.append(type(self).__name__)
+	with pytest.raises(RuntimeError, match="mount_point not defined"):
+		device.mount()
+	with pytest.raises(RuntimeError, match="Not mounted"):
+		device.umount()
+	with pytest.raises(ValueError, match="mount_point not set"):
+		device.abs_path("file")
+	with pytest.raises(ValueError, match="windows_drive not set"):
+		device.win_path("file")
 
-	def fake_read(self: PartitionTable) -> None:
-		read.append(type(self).__name__)
 
-	def fake_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append(command)
-		return ""
+def test_abs_path_and_win_path_resolve_paths_on_mounted_device(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
+	mount_point = tmp_path / "mnt"
+	device.set_mount_point(mount_point)
+	device.set_windows_drive("D")
 
-	monkeypatch.setattr(GPTPartitionTable, "create", fake_create)
-	monkeypatch.setattr(GPTPartitionTable, "read", fake_read)
-	monkeypatch.setattr(MBRPartitionTable, "create", fake_create)
-	monkeypatch.setattr(MBRPartitionTable, "read", fake_read)
-	monkeypatch.setattr(storage_module, "_run_command", fake_run_command)
+	assert device.abs_path(None) == mount_point
+	assert device.abs_path("etc/hosts") == mount_point / "etc/hosts"
+	assert device.abs_path("/etc/hosts") == mount_point / "etc/hosts"
+	assert device.win_path(None) == PureWindowsPath("d:/")
+	assert device.win_path("windows/system32") == PureWindowsPath("d:/windows/system32")
+	assert device.win_path(mount_point / "windows/system32") == PureWindowsPath("d:/windows/system32")
 
-	gpt_table = device.create_partition_table(PartitionTableType.GPT)
-	mbr_table = device.create_partition_table("MBR", 123)
 
-	assert isinstance(gpt_table, GPTPartitionTable)
-	assert isinstance(mbr_table, MBRPartitionTable)
-	assert created == ["GPTPartitionTable", "MBRPartitionTable"]
-	assert read == ["GPTPartitionTable", "MBRPartitionTable"]
+def label_script(fake_commands: CommandRecorder) -> str:
+	"""The script that was passed to sfdisk to write the label."""
+	scripts = [input for command, input in fake_commands.calls if command[0] == "sfdisk" and command[1] != "-J"]
+	assert len(scripts) == 1 and scripts[0] is not None
+	return scripts[0]
 
+
+def test_create_gpt_partition_table_writes_label_with_new_id_and_reads_table(
+	disk_file: StorageDevice, fake_commands: CommandRecorder
+) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json("gpt", [])
+
+	table = disk_file.create_partition_table(PartitionTableType.GPT)
+
+	assert isinstance(table, GPTPartitionTable)
+	assert disk_file.partition_table is table
+	assert re.fullmatch(r"label: gpt\nlabel-id: [0-9a-f-]{36}\nwrite\n", label_script(fake_commands))
+
+
+def test_create_mbr_partition_table_writes_label_with_given_id(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json("dos", [], "0x7b")
+
+	table = disk_file.create_partition_table("MBR", 123)
+
+	assert isinstance(table, MBRPartitionTable)
+	assert label_script(fake_commands) == "label: dos\nlabel-id: 0x0000007b\nwrite\n"
+
+
+def test_create_partition_table_raises_on_unknown_type(disk_file: StorageDevice) -> None:
 	with pytest.raises(ValueError, match="Invalid value 'bsd' for partition table type, supported values are: 'GPT', 'MBR'"):
-		device.create_partition_table("bsd")
+		disk_file.create_partition_table("bsd")
 
-	device.create_filesystem("fat32", "EFI")
-	device.create_filesystem("ntfs", "System")
-	device.create_filesystem("ext4")
 
-	assert commands == [
-		["mkfs.vfat", "-F", "32", "-n", "EFI", "/dev/test2"],
-		["mkfs.ntfs", "--fast", "--force", "-L", "System", "/dev/test2"],
-		["mkfs.ext4", "/dev/test2"],
+@pytest.mark.parametrize(
+	("type", "label", "expected"),
+	[
+		("fat32", "EFI", ["mkfs.vfat", "-F", "32", "-n", "EFI"]),
+		("ntfs", "System", ["mkfs.ntfs", "--fast", "--force", "-L", "System"]),
+		("ext4", None, ["mkfs.ext4"]),
+	],
+)
+def test_create_filesystem_runs_matching_mkfs_command(
+	fake_commands: CommandRecorder, type: str, label: str | None, expected: list[str]
+) -> None:
+	StorageDevice("/dev/testdisk2", load_info=False).create_filesystem(type, label)
+
+	assert fake_commands.commands == [[*expected, "/dev/testdisk2"]]
+
+
+def test_get_sector_size_returns_size_reported_by_block_device(disk_file: StorageDevice, set_sector_size: Callable[[int], None]) -> None:
+	set_sector_size(4096)
+
+	assert disk_file.get_sector_size() == 4096
+
+
+def test_get_sector_size_defaults_to_512_for_files(disk_file: StorageDevice) -> None:
+	assert disk_file.get_sector_size() == 512
+
+
+def test_get_sector_size_raises_on_io_error(disk_file: StorageDevice, monkeypatch: pytest.MonkeyPatch) -> None:
+	def ioctl(fd: int, code: int, buf: bytearray) -> int:
+		raise OSError(errno.EIO, "io error")
+
+	monkeypatch.setattr(fcntl, "ioctl", ioctl)
+
+	with pytest.raises(OSError, match="io error"):
+		disk_file.get_sector_size()
+
+
+@pytest.mark.parametrize(("output", "expected"), [("EXT4\n", "ext4"), ("", None)])
+def test_get_filesystem_type_returns_lowercase_type_or_none(fake_commands: CommandRecorder, output: str, expected: str | None) -> None:
+	fake_commands.outputs["blkid"] = output
+
+	assert StorageDevice("/dev/testdisk1", load_info=False).get_filesystem_type() == expected
+
+
+@pytest.mark.parametrize(("output", "expected"), [("/dev/testdisk1 /mnt ext4\n", True), ("", False)])
+def test_is_mounted_checks_mounts_of_device(fake_commands: CommandRecorder, output: str, expected: bool) -> None:
+	fake_commands.outputs["findmnt"] = output
+
+	assert StorageDevice("/dev/testdisk1", load_info=False).is_mounted() is expected
+
+
+@pytest.mark.parametrize(
+	("file_system", "size", "expected"),
+	[
+		("ext4", "1MiB", [["e2fsck", "-f", "-p", "{dev}"], ["resize2fs", "{dev}", "2048s"]]),
+		("ext3", None, [["e2fsck", "-f", "-p", "{dev}"], ["resize2fs", "{dev}"]]),
+		("ntfs", 2048, [["ntfsresize", "--no-progress-bar", "--size", "1048576", "{dev}"]]),
+		("ntfs", None, [["ntfsresize", "--no-progress-bar", "{dev}"]]),
+	],
+)
+def test_resize_filesystem_runs_commands_of_file_system(
+	disk_file: StorageDevice, fake_commands: CommandRecorder, file_system: str, size: str | int | None, expected: list[list[str]]
+) -> None:
+	fake_commands.outputs["blkid"] = file_system
+
+	disk_file.resize_filesystem(size)
+
+	assert [c for c in fake_commands.commands if c[0] not in ("blkid", "findmnt")] == [
+		[argument.replace("{dev}", disk_file.dev) for argument in command] for command in expected
 	]
 
 
-def test_partition_offset_validation_and_base_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test3")
-	table = PartitionTable(device, "id")
-	partition = Partition(table, 1, type="dummy", path=tmp_path / "part.img")
+def test_resize_filesystem_confirms_ntfsresize(fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["blkid"] = "ntfs"
 
-	assert str(partition) == "Partition(number=1, start=0, size=0)"
-	with pytest.raises(NotImplementedError):
-		partition._sfdisk_command()
-	assert partition.parse_size("4KiB") == 4096
-	assert (partition.start_sector, partition.size_sectors) == (0, 0)
+	StorageDevice("/dev/testdisk1", load_info=False).resize_filesystem()
+
+	assert fake_commands.inputs("ntfsresize") == ["y\n"]
 
 
-def test_mbr_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test4")
-	table = MBRPartitionTable(device, "0x10")
+@pytest.mark.parametrize(
+	("file_system", "mounted", "error", "message"),
+	[
+		("xfs", "", NotImplementedError, "Resizing of file system 'xfs' on '/dev/testdisk1' is not supported"),
+		("", "", NotImplementedError, "no recognized file system"),
+		("ext4", "/dev/testdisk1 /mnt\n", RuntimeError, "is mounted"),
+	],
+)
+def test_resize_filesystem_refuses_unsupported_or_mounted_file_system(
+	fake_commands: CommandRecorder, file_system: str, mounted: str, error: type[Exception], message: str
+) -> None:
+	fake_commands.outputs["blkid"] = file_system
+	fake_commands.outputs["findmnt"] = mounted
+
+	with pytest.raises(error, match=message):
+		StorageDevice("/dev/testdisk1", load_info=False).resize_filesystem()
+
+	assert [c[0] for c in fake_commands.commands if c[0] in ("e2fsck", "resize2fs", "ntfsresize")] == []
+
+
+# --- Partitions
+
+
+@pytest.mark.parametrize(("device_name", "expected"), [("sda", "sda1"), ("nvme0n1", "nvme0n1p1"), ("loop0", "loop0p1")])
+def test_partition_path_is_derived_from_device_and_number(tmp_path: Path, device_name: str, expected: str) -> None:
+	table = GPTPartitionTable(StorageDevice(tmp_path / device_name, load_info=False))
+
+	assert GPTPartition(table, 1, type="linux").path == tmp_path / expected
+
+
+def test_partition_start_and_size_are_available_in_bytes_and_sectors(
+	disk_file: StorageDevice, set_sector_size: Callable[[int], None]
+) -> None:
+	set_sector_size(4096)
+
+	partition = GPTPartition(GPTPartitionTable(disk_file), 1, type="linux", start=2, size="1MiB")
+
+	assert (partition.start, partition.size) == (8192, MIB)
+	assert (partition.start_sector, partition.size_sectors) == (2, 256)
+	assert str(partition) == "GPTPartition(number=1, start=8192, size=1048576)"
+
+
+def test_mbr_partition_accepts_hex_types_and_aliases(disk_file: StorageDevice) -> None:
+	table = MBRPartitionTable(disk_file, "0x10")
 
 	assert table.str_id == "0x00000010"
+	assert MBRPartition(table, 1, type="ef").type == "ef"
+	assert MBRPartition(table, 1, type="uefi").type == "ef"
 
-	with pytest.raises(ValueError, match="Invalid partition number"):
-		MBRPartition(table, 0, type="83")
-	with pytest.raises(ValueError, match="Invalid type"):
-		MBRPartition(table, 1, type="invalid")
+
+@pytest.mark.parametrize(("number", "type"), [(0, "83"), (65, "83"), (1, "invalid"), (1, "efi")])
+def test_mbr_partition_raises_on_invalid_number_or_type(disk_file: StorageDevice, number: int, type: str) -> None:
+	with pytest.raises(ValueError, match="Invalid partition number|Invalid type"):
+		MBRPartition(MBRPartitionTable(disk_file), number, type=type)
+
+
+def test_mbr_partition_warns_about_logical_partitions(disk_file: StorageDevice) -> None:
+	table = MBRPartitionTable(disk_file)
 
 	with log_stream(LOG_WARNING, format="%(message)s") as stream:
-		partition = MBRPartition(table, 5, type="linux", start=1, size=2, path="/dev/test4p5", bootable=True)
+		MBRPartition(table, 5, type="linux")
 
-	assert "Logical MBR partitions not supported" in stream.getvalue()
-	assert partition._sfdisk_command() == "type=83,start=1,size=2,bootable\n"
-
-	boot_calls: list[list[str]] = []
-	boot_outputs = iter(
-		[
-			"unable to automaticly select boot record: ntfs file system",
-			"success",
-			"usage: ms-sys",
-		]
-	)
-
-	def fake_boot_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		boot_calls.append(command)
-		return next(boot_outputs)
-
-	monkeypatch.setattr(storage_module, "_run_command", fake_boot_command)
-	partition.write_boot_record()
-	assert boot_calls == [
-		["ms-sys", "-f", "-w", "/dev/test4p5"],
-		["ms-sys", "-f", "--ntfs", "/dev/test4p5"],
-	]
-
-	with pytest.raises(RuntimeError, match="Failed to write boot record"):
-		partition.write_boot_record("fat16")
-
-	table_calls: list[list[str]] = []
-	table_outputs = iter(["unable to automaticly select boot record", "success", "unable to write"])
-
-	def fake_table_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		table_calls.append(command)
-		return next(table_outputs)
-
-	monkeypatch.setattr(storage_module, "_run_command", fake_table_command)
-	table.write_boot_record()
-	assert table_calls == [
-		["ms-sys", "-f", "-w", "/dev/test4"],
-		["ms-sys", "-f", "--mbr7", "/dev/test4"],
-	]
-	with pytest.raises(RuntimeError, match="Failed to write boot record"):
-		table.write_boot_record("mbr")
-
-	auto_created: list[tuple[int, str]] = []
-
-	def fake_create_partition(self: MBRPartitionTable, partition: MBRPartition) -> MBRPartition:
-		auto_created.append((partition.number, partition.type))
-		return partition
-
-	monkeypatch.setattr(MBRPartitionTable, "_create_partition", fake_create_partition)
-	table._partitions = {1: partition}
-	auto_partition = table.create_partition(type="83")
-	assert auto_partition.number == 2
-	assert auto_created == [(2, "83")]
+	assert "MBR partition 5 of" in stream.getvalue()
+	assert "logical partition" in stream.getvalue()
 
 
-def test_gpt_partition_and_partition_table_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test5")
-	table = GPTPartitionTable(device, uuid4())
-	partition_uuid = uuid4()
+@pytest.mark.parametrize(
+	("type", "expected"),
+	[
+		("linux", LINUX_GPT_TYPE),
+		("swap", SWAP_GPT_TYPE),
+		(LINUX_GPT_TYPE.upper(), LINUX_GPT_TYPE),
+		(UUID(LINUX_GPT_TYPE), LINUX_GPT_TYPE),
+		(None, "00000000-0000-0000-0000-000000000000"),
+	],
+)
+def test_gpt_partition_resolves_type_to_uuid(disk_file: StorageDevice, type: str | UUID | None, expected: str) -> None:
+	assert GPTPartition(GPTPartitionTable(disk_file), 1, type=type).type == expected  # ty: ignore[invalid-argument-type]
 
-	assert table.id == table.str_id
 
-	with pytest.raises(ValueError, match="Invalid partition number"):
-		GPTPartition(table, 129, type="linux")
+@pytest.mark.parametrize(("number", "type"), [(0, "linux"), (129, "linux"), (1, "invalid")])
+def test_gpt_partition_raises_on_invalid_number_or_type(disk_file: StorageDevice, number: int, type: str) -> None:
+	with pytest.raises(ValueError, match="Invalid partition number|Invalid type"):
+		GPTPartition(GPTPartitionTable(disk_file), number, type=type)
 
-	partition = GPTPartition(table, 1, type="linux", start=1, size=2, name="data", uuid=partition_uuid)
-	assert partition.type == "0fc63daf-8483-4772-8e79-3d69d8477de4"
-	assert partition.uuid == str(partition_uuid)
-	assert partition._sfdisk_command() == (f'type=0fc63daf-8483-4772-8e79-3d69d8477de4,uuid={partition_uuid},name="data",start=1,size=2\n')
-	attr_partition = GPTPartition(table, 3, type="linux", attrs="RequiredPartition LegacyBIOSBootable GUID:48,60")
-	assert attr_partition.attrs == "RequiredPartition,LegacyBIOSBootable,GUID:48,60"
-	assert attr_partition._sfdisk_command().endswith(',attrs="RequiredPartition,LegacyBIOSBootable,GUID:48,60"\n')
+
+def test_gpt_partition_generates_uuid_if_none_is_given(disk_file: StorageDevice) -> None:
+	table = GPTPartitionTable(disk_file)
+
+	assert UUID(GPTPartition(table, 1, type="linux").uuid)
+	assert GPTPartition(table, 1, type="linux", uuid="AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA").uuid == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+
+@pytest.mark.parametrize(
+	("attrs", "expected"),
+	[
+		(None, ""),
+		("", ""),
+		("LegacyBIOSBootable", "LegacyBIOSBootable"),
+		("RequiredPartition LegacyBIOSBootable GUID:48,60", "RequiredPartition,LegacyBIOSBootable,GUID:48,60"),
+	],
+)
+def test_gpt_partition_normalizes_attributes(disk_file: StorageDevice, attrs: str | None, expected: str) -> None:
+	assert GPTPartition(GPTPartitionTable(disk_file), 1, type="linux", attrs=attrs).attrs == expected
+
+
+def test_gpt_partition_raises_on_invalid_attribute(disk_file: StorageDevice) -> None:
 	with pytest.raises(ValueError, match="Invalid GPT attribute"):
-		GPTPartition(table, 3, type="linux", attrs="bad;attr")
-	assert GPTPartition(table, 2, type=None).type == "00000000-0000-0000-0000-000000000000"  # ty: ignore[invalid-argument-type]
-	assert GPTPartition(table, 5, type=partition_uuid).type == str(partition_uuid)  # ty: ignore[invalid-argument-type]
+		GPTPartition(GPTPartitionTable(disk_file), 1, type="linux", attrs="bad;attr")
 
-	with pytest.raises(ValueError, match="Invalid type"):
-		GPTPartition(table, 4, type="invalid")
 
-	commands: list[list[str]] = []
+def test_gpt_partition_setters_change_partition_on_disk(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	partition = GPTPartition(GPTPartitionTable(disk_file), 1, type="linux")
+	dev = disk_file.dev
 
-	def fake_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append(command)
-		return ""
-
-	monkeypatch.setattr(storage_module, "_run_command", fake_run_command)
 	partition.set_uuid("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 	partition.set_type(None)
 	partition.set_name("EFI")
 	partition.set_attrs("LegacyBIOSBootable")
 
-	assert commands == [
-		["sfdisk", "--part-uuid", "/dev/test5", "1", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
-		["sfdisk", "--part-type", "/dev/test5", "1", "00000000-0000-0000-0000-000000000000"],
-		["sfdisk", "--part-label", "/dev/test5", "1", "EFI"],
-		["sfdisk", "--part-attrs", "/dev/test5", "1", "LegacyBIOSBootable"],
+	assert fake_commands.commands == [
+		["sfdisk", "--part-uuid", dev, "1", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+		["sfdisk", "--part-type", dev, "1", "00000000-0000-0000-0000-000000000000"],
+		["sfdisk", "--part-label", dev, "1", "EFI"],
+		["sfdisk", "--part-attrs", dev, "1", "LegacyBIOSBootable"],
 	]
-
-	auto_created: list[tuple[int, str]] = []
-
-	def fake_create_partition(self: GPTPartitionTable, part: GPTPartition) -> GPTPartition:
-		auto_created.append((part.number, part.type))
-		return part
-
-	monkeypatch.setattr(GPTPartitionTable, "_create_partition", fake_create_partition)
-	table._partitions = {1: partition}
-	auto_partition = table.create_partition(type="linux")
-	assert auto_partition.number == 2
-	assert auto_created == [(2, "0fc63daf-8483-4772-8e79-3d69d8477de4")]
-
-
-def test_partition_table_factory_read_and_delete(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test6")
-	read_calls: list[str] = []
-
-	def fake_gpt_read(self: GPTPartitionTable) -> None:
-		read_calls.append("gpt")
-
-	def fake_mbr_read(self: MBRPartitionTable) -> None:
-		read_calls.append("mbr")
-
-	monkeypatch.setattr(GPTPartitionTable, "read", fake_gpt_read)
-	monkeypatch.setattr(MBRPartitionTable, "read", fake_mbr_read)
-	monkeypatch.setattr(
-		PartitionTable,
-		"_read_data",
-		classmethod(lambda cls, storage_device: {"partitiontable": {"label": "gpt"}}),
+	assert (partition.uuid, partition.type, partition.name, partition.attrs) == (
+		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		"00000000-0000-0000-0000-000000000000",
+		"EFI",
+		"LegacyBIOSBootable",
 	)
-	assert isinstance(PartitionTable.from_device(device), GPTPartitionTable)
-	monkeypatch.setattr(
-		PartitionTable,
-		"_read_data",
-		classmethod(lambda cls, storage_device: {"partitiontable": {"label": "dos"}}),
-	)
-	assert isinstance(PartitionTable.from_device(device), MBRPartitionTable)
-	assert read_calls == ["gpt", "mbr"]
 
-	monkeypatch.setattr(
-		PartitionTable,
-		"_read_data",
-		classmethod(lambda cls, storage_device: {"partitiontable": {"label": "bsd"}}),
-	)
+
+def test_mbr_partition_write_boot_record_selects_record_for_file_system(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	partition = MBRPartition(MBRPartitionTable(StorageDevice(tmp_path / "disk", load_info=False)), 1, type="07")
+	fake_commands.outputs["ms-sys"] = ["Unable to automaticly select boot record, NTFS file system", "ok"]
+
+	partition.write_boot_record()
+
+	dev = str(partition.path)
+	assert fake_commands.commands == [["ms-sys", "-f", "-w", dev], ["ms-sys", "-f", "--ntfs", dev]]
+
+
+def test_mbr_partition_write_boot_record_uses_given_type_and_raises_on_failure(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	partition = MBRPartition(MBRPartitionTable(StorageDevice(tmp_path / "disk", load_info=False)), 1, type="07")
+	fake_commands.outputs["ms-sys"] = "usage: ms-sys"
+
+	with pytest.raises(RuntimeError, match="Failed to write boot record"):
+		partition.write_boot_record("fat16")
+
+	assert fake_commands.commands == [["ms-sys", "-f", "--fat16", str(partition.path)]]
+
+
+def test_mbr_partition_table_write_boot_record_falls_back_to_mbr7(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["ms-sys"] = ["unable to automaticly select boot record", "ok"]
+
+	MBRPartitionTable(disk_file).write_boot_record()
+
+	assert fake_commands.commands == [["ms-sys", "-f", "-w", disk_file.dev], ["ms-sys", "-f", "--mbr7", disk_file.dev]]
+
+
+def test_mbr_partition_table_write_boot_record_raises_on_failure(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["ms-sys"] = "unable to write"
+
+	with pytest.raises(RuntimeError, match="Failed to write boot record"):
+		MBRPartitionTable(disk_file).write_boot_record("mbr")
+
+
+# --- Partition tables
+
+
+@pytest.mark.parametrize(("label", "table_class"), [("gpt", GPTPartitionTable), ("dos", MBRPartitionTable)])
+def test_from_device_selects_partition_table_by_label(
+	disk_file: StorageDevice, fake_commands: CommandRecorder, label: str, table_class: type
+) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json(label, [], "0x10" if label == "dos" else "A0000000-0000-0000-0000-00000000000F")
+
+	assert type(PartitionTable.from_device(disk_file)) is table_class
+
+
+def test_from_device_raises_on_unsupported_label(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json("bsd", [])
+
 	with pytest.raises(NotImplementedError, match="Partition type bsd not supported"):
-		PartitionTable.from_device(device)
-
-	table = GPTPartitionTable(device, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-	assert str(table) == "GPTPartitionTable(partitions=0)"
-
-	label_calls: list[tuple[list[str], str | None]] = []
-
-	def fake_label_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		label_calls.append((command, input))
-		return ""
-
-	monkeypatch.setattr(storage_module, "_run_command", fake_label_command)
-	table.set_id("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
-	table.create()
-	assert label_calls == [
-		(
-			[
-				"sfdisk",
-				"/dev/test6",
-			],
-			"label: gpt\nlabel-id: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nwrite\n",
-		),
-		(
-			[
-				"sfdisk",
-				"/dev/test6",
-			],
-			"label: gpt\nlabel-id: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nwrite\n",
-		),
-	]
+		PartitionTable.from_device(disk_file)
 
 
-def test_partition_table_sector_size_read_create_and_delete(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice(path="/dev/test7")
-	table = GPTPartitionTable(device, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 4096)
-	assert device.get_sector_size() == 4096
-
-	def raise_enotty(self: StorageDevice, code: int) -> int:
-		raise OSError(errno.ENOTTY, "not a block device")
-
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", raise_enotty)
-	assert device.get_sector_size() == 512
-
-	def raise_eio(self: StorageDevice, code: int) -> int:
-		raise OSError(errno.EIO, "io error")
-
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", raise_eio)
-	with pytest.raises(OSError):
-		device.get_sector_size()
-
-	partition_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab"
-	monkeypatch.setattr(StorageDevice, "get_sector_size", lambda self: 4096)
-	monkeypatch.setattr(
-		GPTPartitionTable,
-		"_read_data",
-		classmethod(
-			lambda cls, storage_device: {
-				"partitiontable": {
-					"id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-					"partitions": [
-						{
-							"node": "/dev/test7p1",
-							"type": "linux",
-							"start": 1,
-							"size": 2,
-							"name": "data",
-							"uuid": partition_uuid,
-						}
-					],
-				}
+def test_read_uses_sector_size_of_device(
+	disk_file: StorageDevice, fake_commands: CommandRecorder, set_sector_size: Callable[[int], None]
+) -> None:
+	set_sector_size(4096)
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json(
+		"gpt",
+		[
+			{
+				"node": f"{disk_file.dev}1",
+				"type": LINUX_GPT_TYPE,
+				"start": 1,
+				"size": 2,
+				"name": "data",
+				"uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 			}
-		),
+		],
+		"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
 	)
+	table = GPTPartitionTable(disk_file)
+
 	table.read()
-	partition = table.get_partition(1)
-	assert isinstance(partition, GPTPartition)
+
 	assert table.id == "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 	assert table.sector_size == 4096
+	partition = table.get_partition(1)
+	assert (partition.start, partition.size, partition.name) == (4096, 8192, "data")
 	assert table.partitions == [partition]
-	assert table.partitions == [partition]
+	assert str(table) == "GPTPartitionTable(partitions=1)"
 
-	with pytest.raises(ValueError, match="Partition 2 does not exist"):
-		table.get_partition(2)
 
-	monkeypatch.setattr(
-		GPTPartitionTable,
-		"_read_data",
-		classmethod(
-			lambda cls, storage_device: {
-				"partitiontable": {
-					"id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-					"partitions": [{"node": "/dev/testx", "type": "linux"}],
-				}
-			}
-		),
-	)
+def test_read_raises_if_partition_node_has_no_number(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json("gpt", [{"node": "/dev/testx", "type": "linux"}])
+
 	with pytest.raises(RuntimeError, match="Failed to get partition number"):
-		table.read()
-
-	commands: list[tuple[list[str], str | None]] = []
-
-	def fake_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append((command, input))
-		return ""
-
-	def fake_read(self: GPTPartitionTable) -> None:
-		partition = GPTPartition(self, 3, type="linux", start=1, size=2, path="/dev/test7p3")
-		partition.path = Mock(spec=Path)
-		partition.path.exists.return_value = True
-		partition.path.is_block_device.return_value = True
-		self._partitions = {3: partition}
-
-	monkeypatch.setattr(storage_module, "_run_command", fake_run_command)
-	monkeypatch.setattr(GPTPartitionTable, "read", fake_read)
-	created = table._create_partition(GPTPartition(table, 3, type="linux", start=1, size=2))
-	assert created.number == 3
-	assert commands[0][0] == ["sfdisk", "-N", "3", "/dev/test7"]
-	assert commands[0][1] is not None
-	assert commands[0][1].startswith("type=0fc63daf-8483-4772-8e79-3d69d8477de4,uuid=")
-	assert commands[0][1].endswith(",start=1,size=2\n")
-	assert commands[1:3] == [(["partprobe", "/dev/test7"], None), (["udevadm", "settle", "--timeout=30"], None)]
-
-	with pytest.raises(ValueError, match="Partition 9 does not exist"):
-		table.delete_partition(9)
-
-	table._partitions = {3: created}
-	table.delete_partition(3)
-	assert commands[3] == (["sfdisk", "--delete", "/dev/test7", "3"], None)
+		GPTPartitionTable(disk_file).read()
 
 
-def _create_mbr_image(path: Path, script: str) -> MBRPartitionTable:
-	path.write_bytes(bytearray(50 * 1024 * 1024))
-	_run_command(["sfdisk", str(path)], input=f"label: dos\nunit: sectors\n\n{script}")
-	table = StorageDevice(path=path).read_partition_table()
-	assert isinstance(table, MBRPartitionTable)
-	return table
+def test_get_partition_raises_if_partition_does_not_exist(disk_file: StorageDevice) -> None:
+	with pytest.raises(ValueError, match="Partition 2 does not exist"):
+		GPTPartitionTable(disk_file).get_partition(2)
 
 
-def test_convert_mbr_to_gpt(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-	mbr = _create_mbr_image(
-		device_path,
-		"start=63, size=2000, type=83\n"
-		"start=4096, size=20480, type=7, bootable\n"
-		"start=30000, size=60000, type=5\n"
-		"start=30063, size=10000, type=82\n",
-	)
-
-	gpt = mbr.convert_to_gpt()
-	assert isinstance(gpt, GPTPartitionTable)
-	assert mbr.device.partition_table is gpt
-	assert isinstance(StorageDevice(path=device_path).read_partition_table(), GPTPartitionTable)
-	assert [p.attrs for p in gpt.partitions] == ["", "LegacyBIOSBootable", ""]
-	assert [(p.number, p.type, p.start // 512, p.size // 512) for p in gpt.partitions] == [
-		(1, "0fc63daf-8483-4772-8e79-3d69d8477de4", 63, 2000),
-		(2, "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", 4096, 20480),
-		(3, "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", 30063, 10000),
-	]
-
-
-def test_convert_mbr_to_gpt_errors(tmp_path: Path) -> None:
-	device_path = tmp_path / "dev"
-
-	# No room for the backup GPT at the end of the disk
-	mbr = _create_mbr_image(device_path, f"start=2048, size={50 * 1024**2 // 512 - 2048}, type=83\n")
-	with pytest.raises(RuntimeError, match="no room for the backup GPT"):
-		mbr.convert_to_gpt()
-	assert isinstance(StorageDevice(path=device_path).read_partition_table(), MBRPartitionTable)
-
-	# Unknown partition type
-	mbr = _create_mbr_image(device_path, "start=2048, size=2048, type=a5\n")
-	with pytest.raises(ValueError, match="Cannot convert MBR partition type"):
-		mbr.convert_to_gpt()
-	assert isinstance(StorageDevice(path=device_path).read_partition_table(), MBRPartitionTable)
-
-
-def _create_gpt_image(path: Path) -> GPTPartitionTable:
-	path.write_bytes(bytearray(50 * 1024 * 1024))
-	_run_command(
-		["sfdisk", str(path)],
-		input=(
-			"label: gpt\nunit: sectors\n\n"
-			'start=2048, size=20480, type=L, name="data", uuid=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, attrs="LegacyBIOSBootable"\n'
-			"start=40960, size=10240, type=L\n"
-		),
-	)
-	table = StorageDevice(path=path).read_partition_table()
-	assert isinstance(table, GPTPartitionTable)
-	return table
-
-
-def test_resize_partition(tmp_path: Path) -> None:
-	table = _create_gpt_image(tmp_path / "dev")
-	partition = table.get_partition(1)
-
-	partition.resize(30000, resize_filesystem=False)
-	assert table.get_partition(1) is partition  # updated in place
-	assert partition.size == 30000 * 512
-	resized = table.get_partition(1)
-	assert (resized.start, resized.size) == (2048 * 512, 30000 * 512)
-	assert (resized.name, resized.uuid, resized.attrs) == ("data", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "LegacyBIOSBootable")
-
-	assert table.resize_partition(1, "10MiB", resize_filesystem=False).size == 10 * 1024**2
-	assert table.resize_partition(1, resize_filesystem=False).size == (40960 - 2048) * 512  # up to the next partition
-	assert table.last_lba is not None
-	assert table.resize_partition(2, resize_filesystem=False).size == (table.last_lba - 40960 + 1) * 512  # up to the end of the disk
-
-	with pytest.raises(ValueError, match="exceeds the available space"):
-		table.resize_partition(1, 40000, resize_filesystem=False)
-	with pytest.raises(ValueError, match="Invalid size"):
-		table.resize_partition(1, 0, resize_filesystem=False)
-	with pytest.raises(ValueError, match="Partition 9 does not exist"):
-		table.resize_partition(9)
-
-
-@pytest.mark.parametrize(
-	("size", "expected_order"),
-	[(10000, ["filesystem", "sfdisk"]), (30000, ["sfdisk", "filesystem"])],
-	ids=["shrink", "grow"],
-)
-def test_resize_partition_filesystem_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, expected_order: list[str]) -> None:
-	table = _create_gpt_image(tmp_path / "dev")
-	order: list[str] = []
-	original_run_command = _run_command
-
-	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		if command[:2] == ["sfdisk", "-N"]:
-			order.append("sfdisk")
-		return original_run_command(command, input, valid_returncodes)
-
-	def resize_filesystem(self: StorageDevice, size: int | None = None) -> None:
-		order.append("filesystem")
-
-	monkeypatch.setattr(storage_module, "_run_command", run_command)
-	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: "ext4")
-	monkeypatch.setattr(StorageDevice, "is_mounted", lambda self: False)
-	monkeypatch.setattr(StorageDevice, "resize_filesystem", resize_filesystem)
-
-	table.resize_partition(1, size)
-	assert order == expected_order
-	assert table.get_partition(1).size == size * 512
-
-
-@pytest.mark.parametrize(("fs_type", "mounted", "error"), [("xfs", False, NotImplementedError), ("ext4", True, RuntimeError)])
-def test_resize_partition_filesystem_not_resizable(
-	tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fs_type: str, mounted: bool, error: type[Exception]
-) -> None:
-	table = _create_gpt_image(tmp_path / "dev")
-	monkeypatch.setattr(StorageDevice, "get_filesystem_type", lambda self: fs_type)
-	monkeypatch.setattr(StorageDevice, "is_mounted", lambda self: mounted)
-
-	with pytest.raises(error):
-		table.resize_partition(1, 10000)
-	assert table.get_partition(1).size == 20480 * 512  # unchanged
-
-
-def test_resize_filesystem_commands(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	device = StorageDevice("/dev/test8")
-	commands: list[tuple[list[str], str | None]] = []
-	fs_type = "ext4"
-
-	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append((command, input))
-		if command[0] == "blkid":
-			return f"{fs_type}\n"
-		return ""
-
-	monkeypatch.setattr(storage_module, "_run_command", run_command)
-	monkeypatch.setattr(StorageDevice, "_ioctl_read", lambda self, code: 512)
-
-	device.resize_filesystem("1MiB")
-	device.resize_filesystem()
-	assert [c for c in commands if c[0][0] in ("e2fsck", "resize2fs")] == [
-		(["e2fsck", "-f", "-p", "/dev/test8"], None),
-		(["resize2fs", "/dev/test8", "2048s"], None),
-		(["e2fsck", "-f", "-p", "/dev/test8"], None),
-		(["resize2fs", "/dev/test8"], None),
-	]
-
-	commands.clear()
-	fs_type = "ntfs"
-	device.resize_filesystem(2048)  # sectors
-	device.resize_filesystem()
-	assert [c for c in commands if c[0][0] == "ntfsresize"] == [
-		(["ntfsresize", "--no-progress-bar", "--size", "1048576", "/dev/test8"], "y\n"),
-		(["ntfsresize", "--no-progress-bar", "/dev/test8"], "y\n"),
-	]
-
-	fs_type = "xfs"
-	with pytest.raises(NotImplementedError, match="not supported"):
-		device.resize_filesystem()
-
-
+@pytest.mark.storage_utils
 def test_read_updates_existing_partition_objects_in_place(tmp_path: Path) -> None:
-	table = _create_gpt_image(tmp_path / "dev")
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
 	partition = table.get_partition(1)
-	_run_command(["sfdisk", "--part-label", str(tmp_path / "dev"), "1", "renamed"])
+	run(["sfdisk", "--part-label", device.dev, "1", "renamed"])
 
 	table.read()
+
 	assert table.get_partition(1) is partition
 	assert partition.name == "renamed"
 
+
+@pytest.mark.storage_utils
+def test_delete_partition_removes_partition(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+
 	table.delete_partition(2)
+
 	assert [p.number for p in table.partitions] == [1]
+	with pytest.raises(ValueError, match="Partition 2 does not exist"):
+		table.delete_partition(2)
 
 
-def test_partition_default_path_and_next_number(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	sda = GPTPartitionTable(StorageDevice("/dev/testdisk"))
-	nvme = GPTPartitionTable(StorageDevice("/dev/testnvme0n1"))
+def test_set_id_and_create_write_label_with_id(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	table = GPTPartitionTable(disk_file, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
-	assert GPTPartition(sda, 1, type="linux").path == Path("/dev/testdisk1")
-	assert GPTPartition(nvme, 2, type="linux").path == Path("/dev/testnvme0n1p2")
+	table.set_id("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+	table.create()
 
-	sda._partitions = {3: GPTPartition(sda, 3, type="linux"), 1: GPTPartition(sda, 1, type="linux")}
-	assert sda._next_partition_number() == 4
+	label = "label: gpt\nlabel-id: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nwrite\n"
+	assert fake_commands.calls == [(["sfdisk", disk_file.dev], label), (["sfdisk", disk_file.dev], label)]
 
 
-def test_mbr_partition_type_must_be_a_complete_hex_value_or_alias(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	table = MBRPartitionTable(StorageDevice("/dev/testdisk"))
+def test_create_partition_writes_partition_to_sfdisk(disk_file: StorageDevice, fake_commands: CommandRecorder) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json(
+		"gpt", [{"node": f"{disk_file.dev}3", "type": LINUX_GPT_TYPE, "start": 2048, "size": 20480}]
+	)
+	table = GPTPartitionTable(disk_file)
 
-	assert MBRPartition(table, 1, type="ef").type == "ef"
-	assert MBRPartition(table, 1, type="uefi").type == "ef"
-	with pytest.raises(ValueError, match="Invalid type"):
-		MBRPartition(table, 1, type="efi")
+	with pytest.raises(RuntimeError, match="does not exist or is not a block device"):
+		table.create_partition(type="linux", number=3, start="1MiB", size="10MiB", name="data")
 
-
-def test_table_write_boot_record_falls_back_to_mbr7(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	commands: list[list[str]] = []
-
-	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append(command)
-		return "Unable to automaticly select boot record" if len(commands) == 1 else "ok"
-
-	monkeypatch.setattr(storage_module, "_run_command", run_command)
-	MBRPartitionTable(StorageDevice("/dev/testdisk")).write_boot_record()
-	assert commands == [["ms-sys", "-f", "-w", "/dev/testdisk"], ["ms-sys", "-f", "--mbr7", "/dev/testdisk"]]
+	script = fake_commands.inputs("sfdisk -N")[0]
+	assert script is not None
+	assert re.fullmatch(rf'type={LINUX_GPT_TYPE},uuid=[0-9a-f-]{{36}},name="data",start=2048,size=20480\n', script)
+	assert fake_commands.commands[0] == ["sfdisk", "-N", "3", disk_file.dev]
 
 
-def test_partition_write_boot_record_selects_file_system_specific_record(monkeypatch: pytest.MonkeyPatch) -> None:
-	monkeypatch.setattr(StorageDevice, "_get_info", _noop_get_info)
-	table = MBRPartitionTable(StorageDevice("/dev/testdisk"))
-	partition = MBRPartition(table, 1, type="07")
-	commands: list[list[str]] = []
+@pytest.mark.parametrize("failing", ["sfdisk -N", "partprobe", "udevadm"])
+def test_create_partition_raises_if_command_fails(disk_file: StorageDevice, fake_commands: CommandRecorder, failing: str) -> None:
+	fake_commands.outputs["sfdisk -J"] = sfdisk_json("dos", [{"node": f"{disk_file.dev}1", "type": "83"}], "0x10")
+	fake_commands.failures[failing] = "failed"
+	table = MBRPartitionTable(disk_file)
 
-	def run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		commands.append(command)
-		return "Unable to automaticly select boot record, NTFS file system" if len(commands) == 1 else "ok"
+	with pytest.raises(RuntimeError, match="failed"):
+		table.create_partition(type="linux")
 
-	monkeypatch.setattr(storage_module, "_run_command", run_command)
+	assert fake_commands.names[-1].startswith(failing.split()[0])
+
+
+# --- Conversion of MBR to GPT
+
+
+@pytest.mark.storage_utils
+def test_convert_to_gpt_keeps_layout_and_maps_types(tmp_path: Path) -> None:
+	script = (
+		"label: dos\nunit: sectors\n\n"
+		"start=63, size=2000, type=83\n"
+		"start=4096, size=20480, type=7, bootable\n"
+		"start=30000, size=60000, type=5\n"
+		"start=30063, size=10000, type=82\n"
+	)
+	device = create_image(tmp_path / "disk.img", script)
+	mbr = get_table(device, MBRPartitionTable)
+
+	gpt = mbr.convert_to_gpt()
+
+	assert device.partition_table is gpt
+	assert isinstance(StorageDevice(device.path).partition_table, GPTPartitionTable)
+	assert [(p.number, p.type, p.start_sector, p.size_sectors) for p in gpt.partitions] == [
+		(1, LINUX_GPT_TYPE, 63, 2000),
+		(2, MS_BASIC_DATA_GPT_TYPE, 4096, 20480),
+		(3, SWAP_GPT_TYPE, 30063, 10000),
+	]
+
+
+@pytest.mark.storage_utils
+def test_convert_to_gpt_maps_bootable_flag_to_legacy_bios_attribute(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", MBR_IMAGE_SCRIPT)
+
+	gpt = get_table(device, MBRPartitionTable).convert_to_gpt()
+
+	assert [p.attrs for p in gpt.partitions] == ["LegacyBIOSBootable", "", ""]
+
+
+@pytest.mark.storage_utils
+def test_convert_to_gpt_raises_and_keeps_mbr_if_there_is_no_room_for_backup_gpt(tmp_path: Path) -> None:
+	script = f"label: dos\nunit: sectors\n\nstart=2048, size={50 * MIB // 512 - 2048}, type=83\n"
+	device = create_image(tmp_path / "disk.img", script)
+
+	with pytest.raises(RuntimeError, match="no room for the backup GPT"):
+		get_table(device, MBRPartitionTable).convert_to_gpt()
+
+	assert isinstance(StorageDevice(device.path).partition_table, MBRPartitionTable)
+
+
+@pytest.mark.storage_utils
+def test_convert_to_gpt_raises_and_keeps_mbr_on_unknown_partition_type(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", "label: dos\nunit: sectors\n\nstart=2048, size=2048, type=a5\n")
+
+	with pytest.raises(ValueError, match="Cannot convert MBR partition type"):
+		get_table(device, MBRPartitionTable).convert_to_gpt()
+
+	assert isinstance(StorageDevice(device.path).partition_table, MBRPartitionTable)
+
+
+# --- Resizing of partitions
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_changes_size_and_keeps_properties(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+	partition = table.get_partition(1)
+
+	partition.resize(30000, resize_filesystem=False)
+
+	assert table.get_partition(1) is partition
+	assert (partition.start, partition.size) == (2048 * 512, 30000 * 512)
+	assert (partition.name, partition.uuid, partition.attrs) == ("data", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "LegacyBIOSBootable")
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_accepts_units(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+
+	assert table.resize_partition(1, "10MiB", resize_filesystem=False).size == 10 * MIB
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_without_size_grows_to_next_partition_or_end_of_disk(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+	assert table.last_lba is not None
+
+	assert table.resize_partition(1, resize_filesystem=False).size == (40960 - 2048) * 512
+	assert table.resize_partition(2, resize_filesystem=False).size == (table.last_lba - 40960 + 1) * 512
+
+
+@pytest.mark.storage_utils
+@pytest.mark.parametrize(
+	("number", "size", "error", "message"),
+	[
+		(1, 40000, ValueError, "exceeds the available space"),
+		(1, 0, ValueError, "must be greater than zero"),
+		(9, 100, ValueError, "Partition 9 does not exist"),
+	],
+)
+def test_resize_partition_raises_on_invalid_request(tmp_path: Path, number: int, size: int, error: type[Exception], message: str) -> None:
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+
+	with pytest.raises(error, match=message):
+		table.resize_partition(number, size)
+
+	assert table.get_partition(1).size == 20480 * 512
+
+
+@pytest.mark.storage_utils
+@pytest.mark.parametrize(
+	("size", "expected_order"), [(10000, ["resize2fs", "sfdisk"]), (30000, ["sfdisk", "resize2fs"])], ids=["shrink", "grow"]
+)
+def test_resize_partition_resizes_filesystem_before_shrinking_and_after_growing(
+	tmp_path: Path, fake_commands: CommandRecorder, size: int, expected_order: list[str]
+) -> None:
+	fake_commands.passthrough = {"sfdisk"}
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+	fake_commands.outputs["blkid"] = "ext4"
+
+	table.resize_partition(1, size)
+
+	resizing = [c[0] for c in fake_commands.commands if c[0] in ("resize2fs", "sfdisk") and c[1:2] != ["-J"]]
+	assert resizing == expected_order
+	assert table.get_partition(1).size == size * 512
+
+
+@pytest.mark.storage_utils
+def test_resize_partition_does_not_touch_filesystem_if_not_requested_or_missing(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	fake_commands.passthrough = {"sfdisk"}
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+
+	table.resize_partition(1, 10000)  # no file system recognized
+	fake_commands.outputs["blkid"] = "ext4"
+	table.resize_partition(1, 12000, resize_filesystem=False)
+
+	assert [c[0] for c in fake_commands.commands if c[0] in ("resize2fs", "e2fsck")] == []
+
+
+@pytest.mark.storage_utils
+@pytest.mark.parametrize(("file_system", "mounted", "error"), [("xfs", "", NotImplementedError), ("ext4", "/dev/x /mnt\n", RuntimeError)])
+def test_resize_partition_refuses_unsupported_or_mounted_filesystem_without_changes(
+	tmp_path: Path, fake_commands: CommandRecorder, file_system: str, mounted: str, error: type[Exception]
+) -> None:
+	fake_commands.passthrough = {"sfdisk"}
+	device = create_image(tmp_path / "disk.img", GPT_IMAGE_SCRIPT)
+	table = get_table(device, GPTPartitionTable)
+	fake_commands.outputs["blkid"] = file_system
+	fake_commands.outputs["findmnt"] = mounted
+
+	with pytest.raises(error):
+		table.resize_partition(1, 10000)
+
+	assert table.get_partition(1).size == 20480 * 512
+
+
+@pytest.mark.storage_utils
+def test_resize_mbr_partition_keeps_type_and_bootable_flag(tmp_path: Path) -> None:
+	device = create_image(tmp_path / "disk.img", MBR_IMAGE_SCRIPT)
+	table = get_table(device, MBRPartitionTable)
+
+	table.resize_partition(1, 30000, resize_filesystem=False)
+
+	partition = table.get_partition(1)
+	assert (partition.type, partition.bootable, partition.size_sectors) == ("83", True, 30000)
+	assert table.get_partition(2).bootable is False
+
+
+@pytest.mark.storage_utils
+@pytest.mark.parametrize("number", [3, 5])
+def test_resize_mbr_partition_refuses_extended_and_logical_partitions(tmp_path: Path, number: int) -> None:
+	device = create_image(tmp_path / "disk.img", MBR_IMAGE_SCRIPT)
+	table = get_table(device, MBRPartitionTable)
+
+	with pytest.raises(NotImplementedError, match="extended and logical"):
+		table.resize_partition(number, 5000, resize_filesystem=False)
+
+
+# --- Real commands on loop devices
+
+
+@pytest.mark.storage_utils
+def test_gpt_table_id_can_be_set_and_is_read_back(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(1)
+	table = device.create_partition_table("GPT")
+	assert isinstance(table, GPTPartitionTable)
+	assert UUID(str(table.id))
+	new_id = uuid4()
+
+	table.set_id(new_id)
+	table.read()
+
+	assert table.id == str(new_id)
+	assert table.str_id == str(new_id)
+
+
+@pytest.mark.storage_utils
+def test_gpt_table_can_be_created_with_given_id(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(1).create_partition_table("GPT", "a0000000-0000-0000-0000-00000000000f")
+
+	table.read()
+
+	assert table.id == "a0000000-0000-0000-0000-00000000000f"
+
+
+@pytest.mark.storage_utils
+def test_gpt_partition_properties_can_be_changed_and_are_read_back(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(10).create_partition_table("GPT")
+	partition = table.create_partition(type=MS_BASIC_DATA_GPT_TYPE, number=1)
+
+	partition.set_uuid("10000000-0000-0000-0000-000000000001")
+	partition.set_type("56e49a75-462a-4ed8-bc43-28221e9a8aee")
+	partition.set_name("my name")
+	partition.set_attrs("LegacyBIOSBootable")
+	table.read()
+
+	assert table.get_partition(1) is partition
+	assert (partition.uuid, partition.type, partition.name, partition.attrs) == (
+		"10000000-0000-0000-0000-000000000001",
+		"56e49a75-462a-4ed8-bc43-28221e9a8aee",
+		"my name",
+		"LegacyBIOSBootable",
+	)
+	partition.set_type("linux")
+	partition.set_type(None)
+	table.read()
+	assert partition.type == "00000000-0000-0000-0000-000000000000"
+
+
+@pytest.mark.storage_utils
+def test_mbr_table_id_can_be_set_and_is_read_back(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(1)
+	table = device.create_partition_table("MBR")
+	assert isinstance(table, MBRPartitionTable)
+	assert isinstance(table.id, int)
+
+	table.set_id(int("aabbccdd", 16))
+	table.read()
+
+	assert table.id == int("aabbccdd", 16)
+	assert table.str_id == "0xaabbccdd"
+	assert device.create_partition_table("MBR", "0xb0").str_id == "0x000000b0"
+
+
+@pytest.mark.storage_utils
+def test_gpt_partitions_are_created_read_and_deleted(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(50)
+	table = device.create_partition_table("GPT")
+	gpt_id = table.id
+
+	table.create_partition(type="uefi", start="1M", size="10M")
+	table.create_partition(type="00000000-0000-0000-0000-000000000002", start="11M", size="11M", name="part 2")
+	table.create_partition(type="00000000-0000-0000-0000-000000000003", start="22M", size="12M")
+	table.create_partition(type="00000000-0000-0000-0000-000000000004", start="34M", size="1M")
+	table.create_partition(type="00000000-0000-0000-0000-000000000005", start="49M", uuid="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+
+	table = StorageDevice(device.dev).read_partition_table()
+	assert isinstance(table, GPTPartitionTable)
+	assert table.id == gpt_id
+	assert table.get_partition(1).type == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+	assert (table.get_partition(1).start, table.get_partition(1).size) == (MIB, 9 * MIB)
+	assert table.get_partition(2).name == "part 2"
+	assert (table.get_partition(3).start, table.get_partition(3).size) == (20 * MIB, 11 * MIB)
+	assert (table.get_partition(5).start, table.get_partition(5).size) == (46 * MIB, 3 * MIB)
+	assert table.get_partition(5).uuid == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	table.delete_partition(3)
+	with pytest.raises(ValueError, match="Partition 3 does not exist"):
+		table.get_partition(3)
+	recreated = table.create_partition(number=3, type="00000000-0000-0000-0000-000000000003", start="22M", size="12M")
+	assert (recreated.start, recreated.size) == (20 * MIB, 11 * MIB)
+
+
+@pytest.mark.storage_utils
+def test_mbr_partitions_are_created_read_and_deleted(loop_device: Callable[[int], StorageDevice]) -> None:
+	device = loop_device(50)
+	table = device.create_partition_table("MBR")
+	mbr_id = table.id
+
+	table.create_partition(type="linux", start="1M", size="10M", bootable=True)
+	table.create_partition(type="a2", start="11M", size="11M")
+	table.create_partition(type="a3", start="22M", size="12M")
+	table.create_partition(type="a4", start="34M")
+
+	table = StorageDevice(device.dev).read_partition_table()
+	assert isinstance(table, MBRPartitionTable)
+	assert table.id == mbr_id
+	assert [(p.number, p.type, p.start, p.size) for p in table.partitions] == [
+		(1, "83", MIB, 9 * MIB),
+		(2, "a2", 10 * MIB, 10 * MIB),
+		(3, "a3", 20 * MIB, 11 * MIB),
+		(4, "a4", 32 * MIB, 18 * MIB),
+	]
+	assert table.get_partition(1).bootable is True
+
+	table.delete_partition(3)
+	with pytest.raises(ValueError, match="Partition 3 does not exist"):
+		table.get_partition(3)
+	assert len(table.create_partition(number=3, type="a3", start="22M", size="12M").path.name) > 0
+	assert len(table.partitions) == 4
+
+
+@pytest.mark.storage_utils
+def test_create_partition_without_number_uses_lowest_unused_number(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(50).create_partition_table("GPT")
+	for _ in range(3):
+		table.create_partition(type="linux", size="5MiB")
+	table.delete_partition(2)
+
+	assert table.create_partition(type="linux", size="5MiB").number == 2
+	assert table.create_partition(type="linux", size="5MiB").number == 4
+
+
+@pytest.mark.storage_utils
+def test_create_partition_raises_if_number_skips_unused_numbers(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(50).create_partition_table("GPT")
+
+	with pytest.raises(RuntimeError, match="Partition 3 was not created"):
+		table.create_partition(type="linux", number=3, size="5MiB")
+
+
+@pytest.mark.storage_utils
+def test_create_filesystem_creates_ntfs_with_label(loop_device: Callable[[int], StorageDevice]) -> None:
+	table = loop_device(10).create_partition_table("GPT")
+	partition = table.create_partition(type=MS_BASIC_DATA_GPT_TYPE)
+
+	partition.create_filesystem("ntfs", "test label")
+
+	assert run(["ntfslabel", partition.dev]).strip() == "test label"
+
+
+@pytest.mark.storage_utils
+@pytest.mark.parametrize(("partition_type", "file_system", "boot_record_types"), [("07", "ntfs", ("ntfs",)), ("0c", "fat32", ("fat16",))])
+def test_boot_records_can_be_written_to_table_and_partition(
+	loop_device: Callable[[int], StorageDevice], partition_type: str, file_system: str, boot_record_types: tuple[str, ...]
+) -> None:
+	table = loop_device(10).create_partition_table(PartitionTableType.MBR)
+	assert isinstance(table, MBRPartitionTable)
+	partition = table.create_partition(type=partition_type)
+	partition.create_filesystem(file_system)
+
+	table.write_boot_record()
 	partition.write_boot_record()
-	assert commands == [["ms-sys", "-f", "-w", "/dev/testdisk1"], ["ms-sys", "-f", "--ntfs", "/dev/testdisk1"]]
-
-	def failing_run_command(command: list[str], input: str | None = None, valid_returncodes: list[int] | None = None) -> str:
-		return "unable to write"
-
-	monkeypatch.setattr(storage_module, "_run_command", failing_run_command)
-	with pytest.raises(RuntimeError, match="Failed to write boot record"):
-		partition.write_boot_record("ntfs")
+	table.write_boot_record("mbr")
+	for boot_record_type in boot_record_types:
+		partition.write_boot_record(boot_record_type)
 
 
-def _ext4_filesystem_size(device: str) -> int:
-	out = _run_command(["dumpe2fs", "-h", device])
+def ext4_filesystem_size(device: str) -> int:
+	out = run(["dumpe2fs", "-h", device])
 	values = dict(line.split(":", 1) for line in out.splitlines() if ":" in line)
 	return int(values["Block count"]) * int(values["Block size"])
 
 
-def _ntfs_filesystem_size(device: str) -> int:
+def ntfs_filesystem_size(device: str) -> int:
 	# --force, because ntfsresize schedules a consistency check after a resize
-	out = _run_command(["ntfsresize", "--info", "--force", "--no-progress-bar", device])
-	return int(re.search(r"Current volume size\s*:\s*(\d+) bytes", out)[1])  # ty: ignore[not-subscriptable]
+	out = run(["ntfsresize", "--info", "--force", "--no-progress-bar", device])
+	match = re.search(r"Current volume size\s*:\s*(\d+) bytes", out)
+	assert match
+	return int(match[1])
 
 
-def _write_test_file(partition: Partition, mount_point: Path, content: bytes) -> None:
+def write_test_file(partition: Partition, mount_point: Path, content: bytes) -> None:
 	partition.mount(mount_point)
 	try:
 		partition.abs_path("data.bin").write_bytes(content)
@@ -1191,7 +1056,7 @@ def _write_test_file(partition: Partition, mount_point: Path, content: bytes) ->
 		partition.umount()
 
 
-def _read_test_file(partition: Partition, mount_point: Path) -> bytes:
+def read_test_file(partition: Partition, mount_point: Path) -> bytes:
 	partition.mount(mount_point)
 	try:
 		return partition.abs_path("data.bin").read_bytes()
@@ -1200,69 +1065,95 @@ def _read_test_file(partition: Partition, mount_point: Path) -> bytes:
 
 
 @pytest.mark.storage_utils
-def test_resize_partition_resizes_ext4_filesystem_without_losing_data(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
-	device = loop_device(100)
-	table = device.create_partition_table("GPT")
+def test_resize_partition_shrinks_and_grows_ext4_filesystem_without_losing_data(
+	loop_device: Callable[[int], StorageDevice], tmp_path: Path
+) -> None:
+	table = loop_device(100).create_partition_table("GPT")
 	partition = table.create_partition(type="linux", start="1MiB", size="40MiB")
 	partition.create_filesystem("ext4")
 	mount_point = tmp_path / "mnt"
-	content = os.urandom(5 * 1024**2)
-	_write_test_file(partition, mount_point, content)
+	content = os.urandom(5 * MIB)
+	write_test_file(partition, mount_point, content)
 
 	partition.resize("20MiB")
-	assert partition.size == 20 * 1024**2
-	assert 10 * 1024**2 < _ext4_filesystem_size(partition.dev) <= partition.size
-	_run_command(["e2fsck", "-fn", partition.dev])
-	assert _read_test_file(partition, mount_point) == content
+
+	assert partition.size == 20 * MIB
+	assert 10 * MIB < ext4_filesystem_size(partition.dev) <= partition.size
+	run(["e2fsck", "-fn", partition.dev])
+	assert read_test_file(partition, mount_point) == content
 
 	partition.resize()
-	assert partition.size == (table.last_lba - partition.start_sector + 1) * 512  # ty: ignore[unsupported-operator]
-	assert partition.size > 90 * 1024**2
-	assert partition.size - 1024**2 < _ext4_filesystem_size(partition.dev) <= partition.size
-	_run_command(["e2fsck", "-fn", partition.dev])
-	assert _read_test_file(partition, mount_point) == content
+
+	assert table.last_lba is not None
+	assert partition.size == (table.last_lba - partition.start_sector + 1) * 512
+	assert partition.size - MIB < ext4_filesystem_size(partition.dev) <= partition.size
+	run(["e2fsck", "-fn", partition.dev])
+	assert read_test_file(partition, mount_point) == content
 
 
 @pytest.mark.storage_utils
 def test_resize_partition_grows_ntfs_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
-	device = loop_device(100)
-	table = device.create_partition_table("GPT")
+	table = loop_device(100).create_partition_table("GPT")
 	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="30MiB")
 	partition.create_filesystem("ntfs")
-	assert _ntfs_filesystem_size(partition.dev) <= 30 * 1024**2
+	assert ntfs_filesystem_size(partition.dev) <= 30 * MIB
 
 	partition.resize("60MiB")
-	assert partition.size == 60 * 1024**2
-	assert 59 * 1024**2 < _ntfs_filesystem_size(partition.dev) <= partition.size
+
+	assert partition.size == 60 * MIB
+	assert 59 * MIB < ntfs_filesystem_size(partition.dev) <= partition.size
 
 
 @pytest.mark.storage_utils
 def test_resize_partition_shrinks_ntfs_filesystem(loop_device: Callable[[int], StorageDevice]) -> None:
-	device = loop_device(100)
-	table = device.create_partition_table("GPT")
+	table = loop_device(100).create_partition_table("GPT")
 	partition = table.create_partition(type="ms_basic_data", start="1MiB", size="60MiB")
 	partition.create_filesystem("ntfs")
 
 	partition.resize("30MiB")
-	assert partition.size == 30 * 1024**2
-	assert 29 * 1024**2 < _ntfs_filesystem_size(partition.dev) <= partition.size
+
+	assert partition.size == 30 * MIB
+	assert 29 * MIB < ntfs_filesystem_size(partition.dev) <= partition.size
 
 
 @pytest.mark.storage_utils
-def test_convert_mbr_to_gpt_keeps_file_systems(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
-	device = loop_device(100)
-	mbr = device.create_partition_table("MBR")
+def test_resize_mbr_partition_resizes_ext4_filesystem(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
+	table = loop_device(100).create_partition_table("MBR")
+	partition = table.create_partition(type="linux", start="1MiB", size="40MiB", bootable=True)
+	partition.create_filesystem("ext4")
+	mount_point = tmp_path / "mnt"
+	content = os.urandom(MIB)
+	write_test_file(partition, mount_point, content)
+
+	partition.resize("20MiB")
+
+	assert partition.size == 20 * MIB
+	run(["e2fsck", "-fn", partition.dev])
+	assert read_test_file(partition, mount_point) == content
+
+
+@pytest.mark.storage_utils
+def test_convert_to_gpt_keeps_file_systems_and_data(loop_device: Callable[[int], StorageDevice], tmp_path: Path) -> None:
+	mbr = loop_device(100).create_partition_table("MBR")
 	assert isinstance(mbr, MBRPartitionTable)
 	mbr.create_partition(type="linux", start="1MiB", size="30MiB", bootable=True)
 	mbr.create_partition(type="ms_basic_data", size="30MiB")
 	mbr.get_partition(1).create_filesystem("ext4")
 	mbr.get_partition(2).create_filesystem("ntfs")
 	mount_point = tmp_path / "mnt"
-	content = os.urandom(1024**2)
-	_write_test_file(mbr.get_partition(1), mount_point, content)
+	content = os.urandom(MIB)
+	write_test_file(mbr.get_partition(1), mount_point, content)
 
 	gpt = mbr.convert_to_gpt()
 
 	assert [p.get_filesystem_type() for p in gpt.partitions] == ["ext4", "ntfs"]
 	assert gpt.get_partition(1).attrs == "LegacyBIOSBootable"
-	assert _read_test_file(gpt.get_partition(1), mount_point) == content
+	assert read_test_file(gpt.get_partition(1), mount_point) == content
+
+
+@pytest.mark.storage_utils
+def test_get_disks_returns_storage_devices() -> None:
+	for disk in get_disks():
+		assert isinstance(disk, StorageDevice)
+		assert disk.path
+		assert disk.size
