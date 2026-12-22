@@ -454,20 +454,31 @@ def _get_interpreter_command(
 	raise FileNotFoundError(f"Interpreter not found: {interpreter}")
 
 
-def _read_to_line_break(pipe: BufferedReader, pending: bytes, max_size: int) -> tuple[bytes, bytes]:
+def _read_segment(pipe: BufferedReader, pending: bytes, max_size: int) -> tuple[bytes, bytes]:
 	"""
-	Read from a pipe until the data ends with a carriage return or a line feed.
+	Read one segment from a pipe.
 
-	Returns the data up to and including the last line break and the data after it.
-	At the end of the stream all remaining data is returned, then empty data.
+	A segment is the data up to and including the first carriage return, line feed or carriage return followed by a line feed.
+	Returns the segment and the data after it. A carriage return at the end of the available data waits for more data,
+	because a line feed may follow. At the end of the stream the remaining data is returned, then empty data.
 	"""
 	while True:
-		end = max(pending.rfind(b"\r"), pending.rfind(b"\n")) + 1
-		if end:
-			return pending[:end], pending[end:]
-		if len(pending) >= max_size:
-			return pending, b""
-		chunk = pipe.read1(max_size - len(pending))
+		carriage_return = pending.find(b"\r", 0, max_size)
+		line_feed = pending.find(b"\n", 0, max_size)
+		segment_end = 0
+		if line_feed != -1 and (carriage_return == -1 or line_feed < carriage_return):
+			segment_end = line_feed + 1
+		elif carriage_return != -1:
+			if carriage_return + 1 < len(pending):
+				segment_end = carriage_return + (2 if pending[carriage_return + 1] == ord("\n") else 1)
+			elif len(pending) >= max_size:
+				segment_end = carriage_return + 1
+		elif len(pending) >= max_size:
+			segment_end = max_size
+		if segment_end:
+			segment_end = min(segment_end, max_size)
+			return pending[:segment_end], pending[segment_end:]
+		chunk = pipe.read1(max_size)
 		if not chunk:
 			return pending, b""
 		pending += chunk
@@ -510,7 +521,7 @@ class Process:
 		session_elevated: bool = False,
 		retry_config: RetryConfig | None = None,
 		start_log_level: int = LOG_NOTICE,
-		carriage_return_is_newline: bool = False,
+		carriage_return_ends_line: bool = False,
 	) -> None:
 		"""
 		Initialize a new Process instance.
@@ -596,9 +607,11 @@ class Process:
 		:param start_log_level:
 			Log level of the message which is logged when the process is started.
 			Use a lower level like LOG_DEBUG for frequently executed commands.
-		:param carriage_return_is_newline:
-			If True, the output is also made available at each carriage return, not only at each line feed.
+		:param carriage_return_ends_line:
+			If True, a carriage return also ends a line, not only a line feed. A carriage return followed by a line feed is one line end.
 			This makes progress lines that a command rewrites in place readable while the command runs.
+			A carriage return at the end of the available data is held back until more data arrives or the stream ends,
+			because a line feed may follow.
 			The captured data is the same, only the time at which it can be read differs.
 		"""
 
@@ -624,7 +637,7 @@ class Process:
 		self._success_exit_codes = None if success_exit_codes is None else set(success_exit_codes)
 		self._retry_config = retry_config or get_retry_config(RetryConfigType.RUN_PROCESS)
 		self._start_log_level = int(start_log_level)
-		self._carriage_return_is_newline = bool(carriage_return_is_newline)
+		self._carriage_return_ends_line = bool(carriage_return_ends_line)
 		# Popen or opsi.process._windows.ElevatedProcess (Windows only)
 		self._proc: Popen | Any | None = None
 		self._attempts = 0
@@ -850,8 +863,8 @@ class Process:
 					if self._end_time:
 						break
 				else:
-					if self._carriage_return_is_newline:
-						data, pending = _read_to_line_break(cast("BufferedReader", pipe), pending, self._read_max)
+					if self._carriage_return_ends_line:
+						data, pending = _read_segment(cast("BufferedReader", pipe), pending, self._read_max)
 					else:
 						data = pipe.readline(self._read_max)
 					data_len = len(data)
@@ -1561,7 +1574,7 @@ def run_command(
 	wait: bool = True,
 	retry_config: RetryConfig | None = None,
 	start_log_level: int = LOG_NOTICE,
-	carriage_return_is_newline: bool = False,
+	carriage_return_ends_line: bool = False,
 ) -> Process:
 	"""
 	Run a command directly and return the Process instance.
@@ -1584,7 +1597,7 @@ def run_command(
 		session_elevated=session_elevated,
 		retry_config=retry_config,
 		start_log_level=start_log_level,
-		carriage_return_is_newline=carriage_return_is_newline,
+		carriage_return_ends_line=carriage_return_ends_line,
 	)
 	if wait:
 		with proc:
@@ -1618,7 +1631,7 @@ def run_script(
 	wait: bool = True,
 	retry_config: RetryConfig | None = None,
 	start_log_level: int = LOG_NOTICE,
-	carriage_return_is_newline: bool = False,
+	carriage_return_ends_line: bool = False,
 ) -> Process:
 	"""
 	Run a script via an interpreter and return the Process instance.
@@ -1644,7 +1657,7 @@ def run_script(
 		session_elevated=session_elevated,
 		retry_config=retry_config,
 		start_log_level=start_log_level,
-		carriage_return_is_newline=carriage_return_is_newline,
+		carriage_return_ends_line=carriage_return_ends_line,
 	)
 	if wait:
 		with proc:
@@ -1678,7 +1691,7 @@ def run_script_file(
 	wait: bool = True,
 	retry_config: RetryConfig | None = None,
 	start_log_level: int = LOG_NOTICE,
-	carriage_return_is_newline: bool = False,
+	carriage_return_ends_line: bool = False,
 ) -> Process:
 	"""
 	Run a script via an interpreter and return the Process instance.
@@ -1704,7 +1717,7 @@ def run_script_file(
 		success_exit_codes=success_exit_codes,
 		retry_config=retry_config,
 		start_log_level=start_log_level,
-		carriage_return_is_newline=carriage_return_is_newline,
+		carriage_return_ends_line=carriage_return_ends_line,
 	)
 	if wait:
 		with proc:

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from enum import IntFlag
 from getpass import getuser
+from io import BufferedReader, RawIOBase
 from pathlib import Path
 from subprocess import list2cmdline
 from types import ModuleType, SimpleNamespace
@@ -39,6 +40,7 @@ from opsi.process._process import (
 	_get_interpreter_command,
 	_powershell_file_command,
 	_quote_powershell_argument,
+	_read_segment,
 	get_process_io_encoding,
 	merge_environment_case_insensitive,
 )
@@ -1808,40 +1810,116 @@ def test_disable_file_system_redirection_skips_revert_if_disable_fails(monkeypat
 
 PROGRESS_SCRIPT = (
 	"import sys\n"
-	"sys.stdout.buffer.write(b'copy 50%\\r')\n"
+	"sys.stdout.buffer.write(b'copy 50%\\rcopy 51%')\n"
 	"sys.stdout.buffer.flush()\n"
+	"sys.stderr.buffer.write(b'ready\\n')\n"
+	"sys.stderr.buffer.flush()\n"
 	"sys.stdin.readline()\n"
-	"sys.stdout.buffer.write(b'copy 100%\\rdone\\n')\n"
+	"sys.stdout.buffer.write(b'\\rdone\\n')\n"
 )
+PROGRESS_OUTPUT = "copy 50%\rcopy 51%\rdone\n"
 
 
-def test_process_carriage_return_is_newline_makes_progress_readable_while_running() -> None:
+class _ChunkedRaw(RawIOBase):
+	"""A raw stream that returns the given chunks one per read."""
+
+	def __init__(self, chunks: list[bytes]) -> None:
+		self._chunks = list(chunks)
+
+	def readable(self) -> bool:
+		return True
+
+	def readinto(self, buffer: Any) -> int:
+		if not self._chunks:
+			return 0
+		chunk = self._chunks.pop(0)
+		size = min(len(buffer), len(chunk))
+		buffer[:size] = chunk[:size]
+		if size < len(chunk):
+			self._chunks.insert(0, chunk[size:])
+		return size
+
+
+def _read_segments(chunks: list[bytes], max_size: int = 100_000) -> list[bytes]:
+	pipe = cast("BufferedReader", BufferedReader(_ChunkedRaw(chunks)))
+	segments: list[bytes] = []
+	pending = b""
+	while True:
+		segment, pending = _read_segment(pipe, pending, max_size)
+		if not segment:
+			return segments
+		segments.append(segment)
+
+
+@pytest.mark.parametrize(
+	("chunks", "max_size", "expected"),
+	[
+		([b"a\rb\nc\r\nd"], 100, [b"a\r", b"b\n", b"c\r\n", b"d"]),
+		([b"abc\r", b"\ndef\n"], 100, [b"abc\r\n", b"def\n"]),
+		([b"50%\r", b"51%\r", b"done\n"], 100, [b"50%\r", b"51%\r", b"done\n"]),
+		([b"ab", b"cd\n"], 100, [b"abcd\n"]),
+		([b"\r"], 100, [b"\r"]),
+		([b"abcdef"], 4, [b"abcd", b"ef"]),
+		([b"abc\r\ndef"], 4, [b"abc\r", b"\n", b"def"]),
+		([], 100, []),
+	],
+	ids=[
+		"several-lines-in-one-chunk",
+		"crlf-split-across-reads",
+		"progress-updates",
+		"line-split-across-reads",
+		"lone-cr-at-end",
+		"max-size",
+		"crlf-at-max-size",
+		"no-data",
+	],
+)
+def test_read_segment_returns_one_segment_per_call(chunks: list[bytes], max_size: int, expected: list[bytes]) -> None:
+	assert _read_segments(chunks, max_size) == expected
+	assert b"".join(expected) == b"".join(chunks)
+
+
+def test_read_segment_with_clixml_filter_removes_header_and_extracts_error() -> None:
+	clixml = (
+		'<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+		'<S S="Error">Write-Error "a &amp; b"_x000D__x000A_</S><S S="Error"> : a &amp; b_x000D__x000A_</S></Objs>\r\n'
+	)
+	data = b"#< CLIXML\r\n" + clixml.encode("utf-8") + b"plain\r\n"
+
+	filtered = b"".join(_filter_clixml(segment, "utf-8") for segment in _read_segments([data]))
+
+	assert filtered == b'Write-Error "a & b"\r\n : a & b\r\nplain\r\n'
+
+
+def test_process_carriage_return_ends_line_makes_progress_readable_while_running() -> None:
 	command = [sys.executable, "-u", "-c", PROGRESS_SCRIPT]
 
-	with Process(command=command, close_stdin=False, carriage_return_is_newline=True) as proc:
+	with Process(command=command, close_stdin=False, carriage_return_ends_line=True) as proc:
+		assert proc.read_stderr_text(timeout=10, truncate=False) == "ready\n"
 		assert proc.read_stdout_text(timeout=10, truncate=False) == "copy 50%\r"
 		assert proc.is_running()
 		proc.write_text("go\n", close=True)
 
-	assert proc.get_stdout_text() == "copy 50%\rcopy 100%\rdone\n"
+	assert proc.get_stdout_text() == PROGRESS_OUTPUT
 
 
-def test_process_without_carriage_return_is_newline_waits_for_the_line_feed() -> None:
+def test_process_without_carriage_return_ends_line_waits_for_the_line_feed() -> None:
 	command = [sys.executable, "-u", "-c", PROGRESS_SCRIPT]
 
 	with Process(command=command, close_stdin=False) as proc:
-		assert proc.read_stdout_text(timeout=1, truncate=False) == ""
+		assert proc.read_stderr_text(timeout=10, truncate=False) == "ready\n"
+		assert proc.read_stdout_text(timeout=0.2, truncate=False) == ""
 		assert proc.is_running()
 		proc.write_text("go\n", close=True)
 
-	assert proc.get_stdout_text() == "copy 50%\rcopy 100%\rdone\n"
+	assert proc.get_stdout_text() == PROGRESS_OUTPUT
 
 
-@pytest.mark.parametrize("carriage_return_is_newline", [False, True])
-def test_process_output_is_the_same_with_and_without_carriage_return_is_newline(carriage_return_is_newline: bool) -> None:
+@pytest.mark.parametrize("carriage_return_ends_line", [False, True])
+def test_process_output_is_the_same_with_and_without_carriage_return_ends_line(carriage_return_ends_line: bool) -> None:
 	script = "import sys\nsys.stdout.buffer.write(b'a\\rb\\nc\\r\\nd')\n"
 
-	with Process(command=[sys.executable, "-c", script], carriage_return_is_newline=carriage_return_is_newline) as proc:
+	with Process(command=[sys.executable, "-c", script], carriage_return_ends_line=carriage_return_ends_line) as proc:
 		pass
 
 	assert proc.get_stdout_text() == "a\rb\nc\r\nd"
