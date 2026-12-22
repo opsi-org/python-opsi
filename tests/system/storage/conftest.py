@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import platform
 import struct
@@ -141,7 +140,7 @@ def set_sector_size(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
 			struct.pack_into("I", buf, 0, sector_size)
 			return 0
 
-		monkeypatch.setattr(fcntl, "ioctl", ioctl)
+		monkeypatch.setattr("fcntl.ioctl", ioctl)
 
 	return set_size
 

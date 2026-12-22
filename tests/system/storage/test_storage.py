@@ -11,7 +11,6 @@ Tests with the fixture loop_device run real commands on loop devices and need ro
 """
 
 import errno
-import fcntl
 import json
 import os
 import platform
@@ -343,7 +342,7 @@ def test_get_sector_size_raises_on_io_error(disk_file: StorageDevice, monkeypatc
 	def ioctl(fd: int, code: int, buf: bytearray) -> int:
 		raise OSError(errno.EIO, "io error")
 
-	monkeypatch.setattr(fcntl, "ioctl", ioctl)
+	monkeypatch.setattr("fcntl.ioctl", ioctl)
 
 	with pytest.raises(OSError, match="io error"):
 		disk_file.get_sector_size()
