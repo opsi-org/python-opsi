@@ -614,6 +614,32 @@ class StorageDevice:
 		out = _run_command(["blkid", "--probe", "--output", "value", "--match-tag", "TYPE", self.dev], valid_returncodes=[0, 2]).strip()
 		return out.lower() or None
 
+	def _get_blkid_tag(self, tag: str) -> str | None:
+		"""Read one tag of the file system with blkid, None if there is no file system or the tag is not set."""
+		out = _run_command(["blkid", "--probe", "--output", "value", "--match-tag", tag, self.dev], valid_returncodes=[0, 2]).strip()
+		return out or None
+
+	def get_label(self) -> str | None:
+		"""
+		Get the label of the file system on the device.
+
+		Returns
+		-------
+		str | None : The label. None if the file system has no label or no file system is recognized.
+		"""
+		return self._get_blkid_tag("LABEL")
+
+	def get_uuid(self) -> str | None:
+		"""
+		Get the UUID of the file system on the device.
+
+		Returns
+		-------
+		str | None : The UUID as blkid reports it, for example the serial number of an NTFS in upper case.
+			None if no file system is recognized.
+		"""
+		return self._get_blkid_tag("UUID")
+
 	def is_mounted(self) -> bool:
 		"""
 		Check if the device is mounted.
