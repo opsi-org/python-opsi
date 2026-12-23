@@ -4,8 +4,10 @@
 # License: AGPL-3.0-only
 
 from opsi.opsi.service.model.type._type import (
+	ActionRequest,
 	Architecture,
 	FirmwareType,
+	InstallationStatus,
 	OperatingSystem,
 	to_action_progress,
 	to_action_request,
@@ -89,8 +91,10 @@ from opsi.opsi.service.model.type._type import (
 )
 
 __all__ = (
+	"ActionRequest",
 	"Architecture",
 	"FirmwareType",
+	"InstallationStatus",
 	"OperatingSystem",
 	"to_action_progress",
 	"to_action_request",
