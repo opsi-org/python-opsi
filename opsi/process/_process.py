@@ -459,8 +459,10 @@ def _read_segment(pipe: BufferedReader, pending: bytes, max_size: int) -> tuple[
 	Read one segment from a pipe.
 
 	A segment is the data up to and including the first carriage return, line feed or carriage return followed by a line feed.
-	Returns the segment and the data after it. A carriage return at the end of the available data waits for more data,
-	because a line feed may follow. At the end of the stream the remaining data is returned, then empty data.
+	A carriage return at the end of the available data ends the segment immediately, so that progress output can be read
+	without waiting for the next update. If a line feed follows later, it is returned as a segment of its own.
+	Returns the segment and the data after it. At the end of the stream the remaining data is returned, then empty data.
+	The pipe is read in bytes, so only encodings in which a line break is a single byte (such as UTF-8) are supported.
 	"""
 	while True:
 		carriage_return = pending.find(b"\r", 0, max_size)
@@ -469,10 +471,7 @@ def _read_segment(pipe: BufferedReader, pending: bytes, max_size: int) -> tuple[
 		if line_feed != -1 and (carriage_return == -1 or line_feed < carriage_return):
 			segment_end = line_feed + 1
 		elif carriage_return != -1:
-			if carriage_return + 1 < len(pending):
-				segment_end = carriage_return + (2 if pending[carriage_return + 1] == ord("\n") else 1)
-			elif len(pending) >= max_size:
-				segment_end = carriage_return + 1
+			segment_end = carriage_return + (2 if pending[carriage_return + 1 : carriage_return + 2] == b"\n" else 1)
 		elif len(pending) >= max_size:
 			segment_end = max_size
 		if segment_end:
@@ -610,8 +609,6 @@ class Process:
 		:param carriage_return_ends_line:
 			If True, a carriage return also ends a line, not only a line feed. A carriage return followed by a line feed is one line end.
 			This makes progress lines that a command rewrites in place readable while the command runs.
-			A carriage return at the end of the available data is held back until more data arrives or the stream ends,
-			because a line feed may follow.
 			The captured data is the same, only the time at which it can be read differs.
 		"""
 

@@ -1810,12 +1810,12 @@ def test_disable_file_system_redirection_skips_revert_if_disable_fails(monkeypat
 
 PROGRESS_SCRIPT = (
 	"import sys\n"
-	"sys.stdout.buffer.write(b'copy 50%\\rcopy 51%')\n"
+	"sys.stdout.buffer.write(b'copy 50%\\r')\n"
 	"sys.stdout.buffer.flush()\n"
 	"sys.stderr.buffer.write(b'ready\\n')\n"
 	"sys.stderr.buffer.flush()\n"
 	"sys.stdin.readline()\n"
-	"sys.stdout.buffer.write(b'\\rdone\\n')\n"
+	"sys.stdout.buffer.write(b'copy 51%\\rdone\\n')\n"
 )
 PROGRESS_OUTPUT = "copy 50%\rcopy 51%\rdone\n"
 
@@ -1855,7 +1855,8 @@ def _read_segments(chunks: list[bytes], max_size: int = 100_000) -> list[bytes]:
 	("chunks", "max_size", "expected"),
 	[
 		([b"a\rb\nc\r\nd"], 100, [b"a\r", b"b\n", b"c\r\n", b"d"]),
-		([b"abc\r", b"\ndef\n"], 100, [b"abc\r\n", b"def\n"]),
+		([b"abc\r\n", b"def\n"], 100, [b"abc\r\n", b"def\n"]),
+		([b"abc\r", b"\ndef\n"], 100, [b"abc\r", b"\n", b"def\n"]),
 		([b"50%\r", b"51%\r", b"done\n"], 100, [b"50%\r", b"51%\r", b"done\n"]),
 		([b"ab", b"cd\n"], 100, [b"abcd\n"]),
 		([b"\r"], 100, [b"\r"]),
@@ -1865,6 +1866,7 @@ def _read_segments(chunks: list[bytes], max_size: int = 100_000) -> list[bytes]:
 	],
 	ids=[
 		"several-lines-in-one-chunk",
+		"crlf-in-one-read",
 		"crlf-split-across-reads",
 		"progress-updates",
 		"line-split-across-reads",
@@ -1877,6 +1879,16 @@ def _read_segments(chunks: list[bytes], max_size: int = 100_000) -> list[bytes]:
 def test_read_segment_returns_one_segment_per_call(chunks: list[bytes], max_size: int, expected: list[bytes]) -> None:
 	assert _read_segments(chunks, max_size) == expected
 	assert b"".join(expected) == b"".join(chunks)
+
+
+def test_read_segment_returns_trailing_carriage_return_without_reading_more() -> None:
+	raw = _ChunkedRaw([b"copy 50%\r", b"copy 51%\r"])
+	pipe = cast("BufferedReader", BufferedReader(raw))
+
+	segment, pending = _read_segment(pipe, b"", 100)
+
+	assert (segment, pending) == (b"copy 50%\r", b"")
+	assert raw._chunks == [b"copy 51%\r"]
 
 
 def test_read_segment_with_clixml_filter_removes_header_and_extracts_error() -> None:
