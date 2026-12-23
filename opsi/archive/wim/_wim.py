@@ -24,8 +24,13 @@ logger = get_logger("opsi")
 # Exit code of wimlib-imagex if a path does not exist in the image
 WIMLIB_ERR_PATH_DOES_NOT_EXIST = 49
 
+# Capturing, verifying and applying large images takes hours on slow storage
+WIMLIB_LONG_TIMEOUT = 8 * 3600
+
+# wimlib chooses the unit of its progress output from the total size
+_UNITS = {"bytes": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
 # Progress line of wimlib-imagex, for example "Extracting file data: 5 MiB of 28 MiB (18%) done"
-_PROGRESS_PERCENT = re.compile(r"\((\d{1,3})%\)")
+_PROGRESS = re.compile(r"(\d+) (bytes|[KMGT]iB) of (\d+) (bytes|[KMGT]iB) \((\d{1,3})%\)")
 
 
 def wim_capture(
@@ -55,7 +60,7 @@ def wim_capture(
 	if unix_data and is_linux():
 		cmd.append("--unix-data")
 
-	run_command(cmd, timeout=8 * 3600)
+	run_command(cmd, timeout=WIMLIB_LONG_TIMEOUT)
 
 
 @dataclass(kw_only=True)
@@ -201,7 +206,7 @@ def wim_verify(wim_file: Path | str) -> None:
 	------
 	ProcessError : If the file is not a readable WIM file or if it is damaged.
 	"""
-	run_command(["wimlib-imagex", "verify", str(wim_file)], timeout=8 * 3600)
+	run_command(["wimlib-imagex", "verify", str(wim_file)], timeout=WIMLIB_LONG_TIMEOUT)
 
 
 def wim_path_exists(wim_file: Path | str, path: str, *, image: int = 1) -> bool:
@@ -240,7 +245,7 @@ def wim_apply(
 	target: Path | str,
 	*,
 	image: int = 1,
-	progress_callback: Callable[[int], None] | None = None,
+	progress_callback: Callable[[int, int, int], None] | None = None,
 ) -> None:
 	"""
 	Apply an image of a WIM file to a directory or to an unmounted NTFS volume.
@@ -256,9 +261,11 @@ def wim_apply(
 	image : int, default: 1
 		The 1-based index of the image.
 
-	progress_callback : Callable[[int], None], optional
-		Called with the progress in percent each time it changes while the files are extracted.
-		If the callback raises an exception, the extraction is stopped and the exception is raised.
+	progress_callback : Callable[[int, int, int], None], optional
+		Called with (percent, processed_mib, total_mib) each time the percentage changes while the files are extracted.
+		The percentage is the value of wimlib, it also works for images smaller than 1 MiB, where the sizes are 0 of 0.
+		The sizes are rounded down to whole MiB. If the callback raises an exception,
+		the extraction is stopped and the exception is raised.
 
 	Raises
 	------
@@ -266,19 +273,25 @@ def wim_apply(
 	"""
 	command = ["wimlib-imagex", "apply", str(wim_file), str(image), str(target)]
 	if not progress_callback:
-		run_command(command, timeout=8 * 3600)
+		run_command(command, timeout=WIMLIB_LONG_TIMEOUT)
 		return
 
 	last_percent = -1
-	with Process(command=command, timeout=8 * 3600, carriage_return_ends_line=True) as process:
+	# Only stdout is read. stderr stays piped and is only reported in the ProcessError if wimlib fails.
+	with Process(command=command, timeout=WIMLIB_LONG_TIMEOUT, carriage_return_ends_line=True) as process:
 		try:
 			while True:
 				output = process.read_stdout_text(timeout=1)
-				for match in _PROGRESS_PERCENT.finditer(output):
-					percent = min(int(match.group(1)), 100)
+				for match in _PROGRESS.finditer(output):
+					processed, processed_unit, total, total_unit, percent_text = match.groups()
+					percent = min(int(percent_text), 100)
 					if percent != last_percent:
 						last_percent = percent
-						progress_callback(percent)
+						progress_callback(
+							percent,
+							int(processed) * _UNITS[processed_unit] // 1024**2,
+							int(total) * _UNITS[total_unit] // 1024**2,
+						)
 				if not output and not process.is_running():
 					break
 		except BaseException:
