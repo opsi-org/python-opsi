@@ -15,7 +15,16 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
-from opsi.archive.wim import WIMImageInfo, WIMImageWindowsInfo, WIMInfo, wim_capture, wim_info, wim_path_exists, wim_verify
+from opsi.archive.wim import (
+	WIMImageInfo,
+	WIMImageWindowsInfo,
+	WIMInfo,
+	wim_apply,
+	wim_capture,
+	wim_info,
+	wim_path_exists,
+	wim_verify,
+)
 from opsi.process import ProcessError, run_command
 
 WIMLIB_ERROR = ""
@@ -645,6 +654,149 @@ def test_wim_path_exists_uses_image_and_one_file_only() -> None:
 		assert wim_path_exists("install.wim", "/Windows/", image=3) is True
 
 	assert run.call_args.args[0] == ["wimlib-imagex", "dir", "install.wim", "3", "--path=/Windows", "--one-file-only"]
+
+
+@pytest.fixture(scope="module")
+def big_wim(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	base = tmp_path_factory.mktemp("big_wim")
+	source = base / "source"
+	source.mkdir()
+	(source / "big.bin").write_bytes(os.urandom(24 * 1024 * 1024))
+	wim_file = base / "big.wim"
+	wim_capture(source, wim_file, image_name="image name", image_description=None)
+	return wim_file
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_wim_apply_extracts_image_to_directory(small_wim: Path, tmp_path: Path, with_callback: bool) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+
+	wim_apply(small_wim, target, progress_callback=(lambda percent, processed_mib, total_mib: None) if with_callback else None)
+
+	assert (target / "Windows" / "System32" / "ntoskrnl.exe").read_bytes() == (
+		tmp_path / "source" / "Windows" / "System32" / "ntoskrnl.exe"
+	).read_bytes()
+	assert (target / "Users").is_dir()
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_apply_reports_increasing_progress_up_to_100(big_wim: Path, tmp_path: Path) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+	progress: list[tuple[int, int, int]] = []
+
+	def on_progress(percent: int, processed_mib: int, total_mib: int) -> None:
+		progress.append((percent, processed_mib, total_mib))
+
+	wim_apply(big_wim, target, progress_callback=on_progress)
+
+	assert len(progress) > 2
+	percents = [percent for percent, _, _ in progress]
+	assert percents == sorted(set(percents))
+	assert {total_mib for _, _, total_mib in progress} == {24}
+	processed = [processed_mib for _, processed_mib, _ in progress]
+	assert processed == sorted(processed)
+	assert progress[-1] == (100, 24, 24)
+	assert (target / "big.bin").stat().st_size == 24 * 1024 * 1024
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_wim_apply_raises_for_missing_image_or_file(small_wim: Path, tmp_path: Path, with_callback: bool) -> None:
+	callback = (lambda percent, processed_mib, total_mib: None) if with_callback else None
+
+	with pytest.raises(ProcessError):
+		wim_apply(small_wim, tmp_path / "target", image=2, progress_callback=callback)
+	with pytest.raises(ProcessError):
+		wim_apply(tmp_path / "missing.wim", tmp_path / "target", progress_callback=callback)
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_apply_stops_and_raises_if_the_callback_fails(big_wim: Path, tmp_path: Path) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+
+	def callback(percent: int, processed_mib: int, total_mib: int) -> None:
+		raise ValueError("stop")
+
+	with pytest.raises(ValueError, match="stop"):
+		wim_apply(big_wim, target, progress_callback=callback)
+
+
+def test_wim_apply_uses_image_and_target() -> None:
+	with patch("opsi.archive.wim._wim.run_command") as run:
+		wim_apply("install.wim", "/mnt/target", image=3)
+
+	assert run.call_args.args[0] == ["wimlib-imagex", "apply", "install.wim", "3", "/mnt/target"]
+
+
+@pytest.mark.parametrize(
+	("line", "expected"),
+	[
+		("Extracting file data: 5 MiB of 28 MiB (18%) done", (18, 5, 28)),
+		("Extracting file data: 1 GiB of 2 GiB (50%) done", (50, 1024, 2048)),
+		("Extracting file data: 3000 bytes of 3000 bytes (100%) done", (100, 0, 0)),
+		("Extracting file data: 2048 KiB of 4096 KiB (50%) done", (50, 2, 4)),
+		("Extracting file data: 1 TiB of 2 TiB (50%) done", (50, 1024**2, 2 * 1024**2)),
+		("Extracting file data: 5 MiB of 28 MiB (150%) done", (100, 5, 28)),
+	],
+)
+def test_wim_apply_converts_the_units_of_progress_lines(line: str, expected: tuple[int, int, int]) -> None:
+	received: list[tuple[int, int, int]] = []
+
+	def on_progress(percent: int, processed_mib: int, total_mib: int) -> None:
+		received.append((percent, processed_mib, total_mib))
+
+	with patch("opsi.archive.wim._wim.Process") as process_class:
+		process = process_class.return_value.__enter__.return_value
+		process.read_stdout_text.side_effect = [line, ""]
+		process.is_running.return_value = False
+
+		wim_apply("install.wim", "/mnt/target", progress_callback=on_progress)
+
+	assert received == [expected]
+
+
+def test_wim_apply_reports_each_percentage_once_and_starts_the_process_for_live_output() -> None:
+	received: list[tuple[int, int, int]] = []
+
+	def on_progress(percent: int, processed_mib: int, total_mib: int) -> None:
+		received.append((percent, processed_mib, total_mib))
+
+	with patch("opsi.archive.wim._wim.Process") as process_class:
+		process = process_class.return_value.__enter__.return_value
+		process.read_stdout_text.side_effect = [
+			"Extracting file data: 1 MiB of 4 MiB (25%) done",
+			"Extracting file data: 1 MiB of 4 MiB (25%) done",
+			"Extracting file data: 2 MiB of 4 MiB (50%) done",
+			"",
+		]
+		process.is_running.return_value = False
+
+		wim_apply("install.wim", "/mnt/target", image=2, progress_callback=on_progress)
+
+	assert received == [(25, 1, 4), (50, 2, 4)]
+	assert process_class.call_args.kwargs == {
+		"command": ["wimlib-imagex", "apply", "install.wim", "2", "/mnt/target"],
+		"timeout": 8 * 3600,
+		"carriage_return_ends_line": True,
+	}
+
+
+def test_wim_apply_stops_the_process_if_the_callback_raises() -> None:
+	def on_progress(percent: int, processed_mib: int, total_mib: int) -> None:
+		raise ValueError("stop")
+
+	with patch("opsi.archive.wim._wim.Process") as process_class:
+		process = process_class.return_value.__enter__.return_value
+		process.read_stdout_text.return_value = "Extracting file data: 1 MiB of 4 MiB (25%) done"
+
+		with pytest.raises(ValueError, match="stop"):
+			wim_apply("install.wim", "/mnt/target", progress_callback=on_progress)
+
+	process.stop.assert_called_once_with()
 
 
 @pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
