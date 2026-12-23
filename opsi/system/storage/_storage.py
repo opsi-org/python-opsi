@@ -619,7 +619,7 @@ class StorageDevice:
 		out = _run_command(["blkid", "--probe", "--output", "value", "--match-tag", tag, self.dev], valid_returncodes=[0, 2]).strip()
 		return out or None
 
-	def get_label(self) -> str | None:
+	def get_filesystem_label(self) -> str | None:
 		"""
 		Get the label of the file system on the device.
 
@@ -629,7 +629,7 @@ class StorageDevice:
 		"""
 		return self._get_blkid_tag("LABEL")
 
-	def get_uuid(self) -> str | None:
+	def get_filesystem_uuid(self) -> str | None:
 		"""
 		Get the UUID of the file system on the device.
 

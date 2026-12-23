@@ -356,18 +356,18 @@ def test_get_filesystem_type_returns_lowercase_type_or_none(fake_commands: Comma
 
 
 @pytest.mark.parametrize(("output", "expected"), [("data disk\n", "data disk"), ("\n", None), ("", None)])
-def test_get_label_returns_label_or_none(fake_commands: CommandRecorder, output: str, expected: str | None) -> None:
+def test_get_filesystem_label_returns_label_or_none(fake_commands: CommandRecorder, output: str, expected: str | None) -> None:
 	fake_commands.outputs["blkid"] = output
 
-	assert StorageDevice("/dev/testdisk1", load_info=False).get_label() == expected
+	assert StorageDevice("/dev/testdisk1", load_info=False).get_filesystem_label() == expected
 	assert fake_commands.commands == [["blkid", "--probe", "--output", "value", "--match-tag", "LABEL", "/dev/testdisk1"]]
 
 
 @pytest.mark.parametrize(("output", "expected"), [("7C3A5B0F3A5AC8E6\n", "7C3A5B0F3A5AC8E6"), ("", None)])
-def test_get_uuid_returns_uuid_unchanged_or_none(fake_commands: CommandRecorder, output: str, expected: str | None) -> None:
+def test_get_filesystem_uuid_returns_uuid_unchanged_or_none(fake_commands: CommandRecorder, output: str, expected: str | None) -> None:
 	fake_commands.outputs["blkid"] = output
 
-	assert StorageDevice("/dev/testdisk1", load_info=False).get_uuid() == expected
+	assert StorageDevice("/dev/testdisk1", load_info=False).get_filesystem_uuid() == expected
 	assert fake_commands.commands == [["blkid", "--probe", "--output", "value", "--match-tag", "UUID", "/dev/testdisk1"]]
 
 
