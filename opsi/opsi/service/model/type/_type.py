@@ -96,6 +96,26 @@ class Architecture(MappedStrEnum):
 		return self.value
 
 
+class InstallationStatus(MappedStrEnum):
+	INSTALLED = "installed"
+	NOT_INSTALLED = "not_installed"
+	UNKNOWN = "unknown"
+
+	_NAME = enum.nonmember("installation status")
+
+
+class ActionRequest(MappedStrEnum):
+	SETUP = "setup"
+	UNINSTALL = "uninstall"
+	UPDATE = "update"
+	ALWAYS = "always"
+	ONCE = "once"
+	CUSTOM = "custom"
+	NONE = "none"
+
+	_NAME = enum.nonmember("action request")
+
+
 class FirmwareType(MappedStrEnum):
 	BIOS = "BIOS"
 	UEFI = "UEFI"
@@ -496,8 +516,8 @@ def to_product_target_configuration(value: Any) -> str:
 
 def to_installation_status(value: Any) -> str:
 	value = to_string_lower(value)
-	if value and value not in ("installed", "not_installed", "unknown"):
-		raise ValueError(f"Bad installation status: '{value}'")
+	if value:
+		return InstallationStatus(value).value
 	return value
 
 
@@ -506,8 +526,7 @@ def to_action_request(value: Any) -> str | None:
 	if value:
 		if value == "undefined":
 			return None
-		elif value not in ("setup", "uninstall", "update", "always", "once", "custom", "none"):
-			raise ValueError(f"Bad action request: '{value}'")
+		return ActionRequest(value).value
 	return value
 
 

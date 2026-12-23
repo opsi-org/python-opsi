@@ -25,6 +25,8 @@ from typing import Any, Self, TypeVar, cast
 
 from opsi.logging import get_logger
 from opsi.opsi.service.model.type import (
+	ActionRequest,
+	InstallationStatus,
 	to_action_progress,
 	to_action_request,
 	to_action_result,
@@ -2108,12 +2110,12 @@ class ProductDependency(Relationship):
 		productId: str,
 		productVersion: str,
 		packageVersion: str,
-		productAction: str,
+		productAction: ActionRequest | str,
 		requiredProductId: str,
 		requiredProductVersion: str | None = None,
 		requiredPackageVersion: str | None = None,
-		requiredAction: str | None = None,
-		requiredInstallationStatus: str | None = None,
+		requiredAction: ActionRequest | str | None = None,
+		requiredInstallationStatus: InstallationStatus | str | None = None,
 		requirementType: str | None = None,
 	):
 		self.requiredProductVersion: str | None = None
@@ -2163,7 +2165,7 @@ class ProductDependency(Relationship):
 	def getProductAction(self) -> str | None:
 		return self.productAction
 
-	def setProductAction(self, productAction: str) -> None:
+	def setProductAction(self, productAction: ActionRequest | str) -> None:
 		self.productAction = to_action_request(productAction)
 
 	def getRequiredProductId(self) -> str | None:
@@ -2187,13 +2189,13 @@ class ProductDependency(Relationship):
 	def getRequiredAction(self) -> str | None:
 		return self.requiredAction
 
-	def setRequiredAction(self, requiredAction: str) -> None:
+	def setRequiredAction(self, requiredAction: ActionRequest | str) -> None:
 		self.requiredAction = to_action_request(requiredAction)
 
 	def getRequiredInstallationStatus(self) -> str | None:
 		return self.requiredInstallationStatus
 
-	def setRequiredInstallationStatus(self, requiredInstallationStatus: str) -> None:
+	def setRequiredInstallationStatus(self, requiredInstallationStatus: InstallationStatus | str) -> None:
 		self.requiredInstallationStatus = to_installation_status(requiredInstallationStatus)
 
 	def getRequirementType(self) -> str | None:
@@ -2440,9 +2442,9 @@ class ProductOnClient(Relationship):
 		productType: str,
 		clientId: str,
 		targetConfiguration: str | None = None,
-		installationStatus: str | None = None,
-		actionRequest: str | None = None,
-		lastAction: str | None = None,
+		installationStatus: InstallationStatus | str | None = None,
+		actionRequest: ActionRequest | str | None = None,
+		lastAction: ActionRequest | str | None = None,
 		actionProgress: str | None = None,
 		actionResult: str | None = None,
 		productVersion: str | None = None,
@@ -2538,13 +2540,13 @@ class ProductOnClient(Relationship):
 	def getInstallationStatus(self) -> str | None:
 		return self.installationStatus
 
-	def setInstallationStatus(self, installationStatus: str) -> None:
+	def setInstallationStatus(self, installationStatus: InstallationStatus | str) -> None:
 		self.installationStatus = to_installation_status(installationStatus)
 
 	def getActionRequest(self) -> str | None:
 		return self.actionRequest
 
-	def setActionRequest(self, actionRequest: str) -> None:
+	def setActionRequest(self, actionRequest: ActionRequest | str) -> None:
 		self.actionRequest = to_action_request(actionRequest)
 
 	def getActionProgress(self) -> str | None:
@@ -2560,7 +2562,7 @@ class ProductOnClient(Relationship):
 	def getLastAction(self) -> str | None:
 		return self.lastAction
 
-	def setLastAction(self, lastAction: str) -> None:
+	def setLastAction(self, lastAction: ActionRequest | str) -> None:
 		self.lastAction = to_action_request(lastAction)
 
 	def getActionResult(self) -> str | None:
