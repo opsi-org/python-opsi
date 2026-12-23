@@ -116,6 +116,14 @@ class ActionRequest(MappedStrEnum):
 	_NAME = enum.nonmember("action request")
 
 
+class ActionResult(MappedStrEnum):
+	FAILED = "failed"
+	SUCCESSFUL = "successful"
+	NONE = "none"
+
+	_NAME = enum.nonmember("action result")
+
+
 class FirmwareType(MappedStrEnum):
 	BIOS = "BIOS"
 	UEFI = "UEFI"
@@ -542,9 +550,7 @@ def to_action_result(value: Any) -> str | None:
 	value = to_string_lower(value)
 	if not value:
 		return None
-	if value not in ("failed", "successful", "none"):
-		raise ValueError(f"Bad action result: '{value}'")
-	return value
+	return ActionResult(value).value
 
 
 def to_cache_request(value: Any) -> str | None:

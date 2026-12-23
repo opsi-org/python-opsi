@@ -26,6 +26,7 @@ from typing import Any, Self, TypeVar, cast
 from opsi.logging import get_logger
 from opsi.opsi.service.model.type import (
 	ActionRequest,
+	ActionResult,
 	InstallationStatus,
 	to_action_progress,
 	to_action_request,
@@ -2446,7 +2447,7 @@ class ProductOnClient(Relationship):
 		actionRequest: ActionRequest | str | None = None,
 		lastAction: ActionRequest | str | None = None,
 		actionProgress: str | None = None,
-		actionResult: str | None = None,
+		actionResult: ActionResult | str | None = None,
 		productVersion: str | None = None,
 		packageVersion: str | None = None,
 		modificationTime: str | None = None,
@@ -2568,7 +2569,7 @@ class ProductOnClient(Relationship):
 	def getActionResult(self) -> str | None:
 		return self.actionResult
 
-	def setActionResult(self, actionResult: str) -> None:
+	def setActionResult(self, actionResult: ActionResult | str) -> None:
 		self.actionResult = to_action_result(actionResult)
 
 	def getProductVersion(self) -> str | None:

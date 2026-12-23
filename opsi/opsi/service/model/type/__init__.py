@@ -5,6 +5,7 @@
 
 from opsi.opsi.service.model.type._type import (
 	ActionRequest,
+	ActionResult,
 	Architecture,
 	FirmwareType,
 	InstallationStatus,
@@ -92,6 +93,7 @@ from opsi.opsi.service.model.type._type import (
 
 __all__ = (
 	"ActionRequest",
+	"ActionResult",
 	"Architecture",
 	"FirmwareType",
 	"InstallationStatus",
