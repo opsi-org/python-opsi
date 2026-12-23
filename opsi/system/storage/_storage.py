@@ -12,6 +12,7 @@ import json
 import os
 import re
 import struct
+from collections.abc import Mapping
 from decimal import Decimal
 from itertools import count
 from pathlib import Path, PureWindowsPath
@@ -55,8 +56,20 @@ GPT_BACKUP_SECTORS = 33
 GPT_ATTR_RE = re.compile(r"^(?:[A-Za-z]+|(?:GUID:)?\d+)$")
 GPT_LEGACY_BIOS_BOOTABLE = "LegacyBIOSBootable"
 
-EXT_FILESYSTEMS = ("ext2", "ext3", "ext4")
-RESIZABLE_FILESYSTEMS = (*EXT_FILESYSTEMS, "ntfs")
+
+class FileSystemType(enum.StrEnum):
+	"""Common file system types. The set is open, functions that accept a FileSystemType also accept any other type as string."""
+
+	EXT2 = "ext2"
+	EXT3 = "ext3"
+	EXT4 = "ext4"
+	NTFS = "ntfs"
+	VFAT = "vfat"
+	EXFAT = "exfat"
+
+
+EXT_FILESYSTEMS = (FileSystemType.EXT2, FileSystemType.EXT3, FileSystemType.EXT4)
+RESIZABLE_FILESYSTEMS = (*EXT_FILESYSTEMS, FileSystemType.NTFS)
 
 MBR_EXTENDED_TYPES = {"05", "0f", "85"}
 MBR_TO_GPT_TYPES = {
@@ -68,6 +81,23 @@ MBR_TO_GPT_TYPES = {
 	"27": "ms_recovery",
 	**dict.fromkeys(("01", "04", "06", "07", "0b", "0c", "0e"), "ms_basic_data"),
 }
+
+
+def _format_mount_options(options: Mapping[str, str | int | bool | None] | str) -> str:
+	"""Format mount options, for example {"ro": True, "uid": 1000} becomes "ro,uid=1000"."""
+	if isinstance(options, str):
+		return options
+	parts = []
+	for key, value in options.items():
+		if value is False:
+			continue
+		if value is True or value is None:
+			parts.append(key)
+			continue
+		if "," in str(value):
+			raise ValueError(f"Invalid value for mount option {key!r}: {value!r}")
+		parts.append(f"{key}={value}")
+	return ",".join(parts)
 
 
 def _normalize_mbr_type(type: str) -> str:
@@ -378,7 +408,13 @@ class StorageDevice:
 		"""
 		self.mount_point = Path(mount_point) if not isinstance(mount_point, Path) else mount_point
 
-	def mount(self, mount_point: Path | str | None = None, *, type: str | None = None, options: str | None = None) -> None:
+	def mount(
+		self,
+		mount_point: Path | str | None = None,
+		*,
+		fs_type: FileSystemType | str | None = None,
+		options: Mapping[str, str | int | bool | None] | str | None = None,
+	) -> None:
 		"""
 		Mount the device and create the mount point if it does not exist.
 
@@ -387,27 +423,33 @@ class StorageDevice:
 		mount_point : Path | str, optional
 			The mount point. If not given, the mount point set before is used.
 
-		type : str, optional
-			The file system type, for example "ntfs-3g". If not given, mount detects the type.
+		fs_type : FileSystemType | str, optional
+			The file system type, for example FileSystemType.NTFS or "ntfs-3g". If not given, mount detects the type.
 
-		options : str, optional
-			Mount options separated by commas, for example "ro".
+		options : Mapping[str, str | int | bool | None] | str, optional
+			Mount options. A mapping is formatted as comma separated list: True or None adds the option as flag,
+			False omits it and any other value is added as key=value, so {"ro": True, "uid": 1000} becomes "ro,uid=1000".
+			A string is passed on unchanged.
 
 		Raises
 		------
 		RuntimeError : If no mount point is defined or mounting fails.
+		ValueError : If the value of a mount option contains a comma.
 		"""
 		if mount_point:
 			self.set_mount_point(mount_point)
 		if not self.mount_point:
 			raise RuntimeError("mount_point not defined")
-		logger.info("Mounting device '%s' to '%s'", self.dev, self.mount_point)
+		mount_options = _format_mount_options(options) if options else ""
+		logger.info(
+			"Mounting device '%s' to '%s' (type: %s, options: %s)", self.dev, self.mount_point, fs_type or "auto", mount_options or "none"
+		)
 		self.mount_point.mkdir(parents=True, exist_ok=True)
 		command = ["mount"]
-		if type:
-			command += ["-t", type]
-		if options:
-			command += ["-o", options]
+		if fs_type:
+			command += ["-t", str(fs_type)]
+		if mount_options:
+			command += ["-o", mount_options]
 		_run_command([*command, self.dev, str(self.mount_point)])
 
 	def umount(self) -> None:
@@ -758,7 +800,7 @@ class StorageDevice:
 		if clear_ntfs_check_flag:
 			self._clear_ntfs_check_flag()
 
-	def create_filesystem(self, type: str, label: str | None = None) -> None:
+	def create_filesystem(self, type: FileSystemType | str, label: str | None = None) -> None:
 		"""
 		Create a file system on the device. Existing data is lost.
 

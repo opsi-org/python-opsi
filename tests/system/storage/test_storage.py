@@ -18,17 +18,19 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
-from opsi.logging import LOG_WARNING
+from opsi.logging import LOG_INFO, LOG_WARNING
 from opsi.testing.helper import log_stream
 
 if platform.system() != "Linux":
 	pytest.skip("storage tests are only relevant on Linux", allow_module_level=True)
 
 from opsi.system.storage import (
+	FileSystemType,
 	GPTPartition,
 	GPTPartitionTable,
 	MBRPartition,
@@ -255,14 +257,17 @@ def test_mount_and_umount_run_commands_and_create_mount_point(tmp_path: Path, fa
 @pytest.mark.parametrize(
 	("kwargs", "expected"),
 	[
-		({"type": "ntfs-3g"}, ["mount", "-t", "ntfs-3g"]),
+		({"fs_type": "ntfs-3g"}, ["mount", "-t", "ntfs-3g"]),
+		({"fs_type": FileSystemType.NTFS}, ["mount", "-t", "ntfs"]),
 		({"options": "ro"}, ["mount", "-o", "ro"]),
-		({"type": "ntfs-3g", "options": "ro,noatime"}, ["mount", "-t", "ntfs-3g", "-o", "ro,noatime"]),
-		({"type": None, "options": ""}, ["mount"]),
+		({"fs_type": "ntfs-3g", "options": "ro,noatime"}, ["mount", "-t", "ntfs-3g", "-o", "ro,noatime"]),
+		({"fs_type": None, "options": ""}, ["mount"]),
+		({"options": {}}, ["mount"]),
+		({"options": {"rw": False}}, ["mount"]),
 	],
 )
 def test_mount_passes_file_system_type_and_options(
-	tmp_path: Path, fake_commands: CommandRecorder, kwargs: dict[str, str | None], expected: list[str]
+	tmp_path: Path, fake_commands: CommandRecorder, kwargs: dict[str, Any], expected: list[str]
 ) -> None:
 	device = StorageDevice("/dev/testdisk1", load_info=False)
 	mount_point = tmp_path / "mnt"
@@ -271,6 +276,54 @@ def test_mount_passes_file_system_type_and_options(
 
 	assert fake_commands.commands == [[*expected, "/dev/testdisk1", str(mount_point)]]
 	assert device.mount_point == mount_point
+
+
+@pytest.mark.parametrize(
+	("options", "expected"),
+	[
+		({"ro": True}, "ro"),
+		({"ro": None}, "ro"),
+		({"rw": False, "ro": True}, "ro"),
+		({"uid": 1000}, "uid=1000"),
+		({"uid": 0}, "uid=0"),
+		({"ro": True, "uid": 1000, "iocharset": "utf8", "noatime": None, "sync": False}, "ro,uid=1000,iocharset=utf8,noatime"),
+		("ro,uid=1000", "ro,uid=1000"),
+	],
+)
+def test_mount_formats_options(tmp_path: Path, fake_commands: CommandRecorder, options: Any, expected: str) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
+	mount_point = tmp_path / "mnt"
+
+	device.mount(mount_point, options=options)
+
+	assert fake_commands.commands == [["mount", "-o", expected, "/dev/testdisk1", str(mount_point)]]
+
+
+def test_mount_rejects_option_value_with_comma(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
+	mount_point = tmp_path / "mnt"
+
+	with pytest.raises(ValueError, match="mount option 'uid'"):
+		device.mount(mount_point, options={"uid": "1,2"})
+
+	assert fake_commands.commands == []
+	assert not mount_point.exists()
+
+
+def test_mount_logs_file_system_type_and_options(tmp_path: Path, fake_commands: CommandRecorder) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
+
+	with log_stream(LOG_INFO, format="%(message)s") as stream:
+		device.mount(tmp_path / "mnt", fs_type=FileSystemType.NTFS, options={"ro": True, "uid": 1000})
+
+	assert "(type: ntfs, options: ro,uid=1000)" in stream.getvalue()
+
+
+def test_file_system_type_is_a_string_enum_that_accepts_other_types_as_string() -> None:
+	assert FileSystemType.NTFS == "ntfs"
+	assert str(FileSystemType.EXT4) == "ext4"
+	assert isinstance(FileSystemType.VFAT, str)
+	assert "ntfs" in (FileSystemType.NTFS,)
 
 
 def test_mount_point_and_windows_drive_are_required_for_paths() -> None:
