@@ -7,6 +7,8 @@
 WIM handling
 """
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,13 +16,16 @@ from types import GenericAlias, UnionType
 from typing import Any, cast
 
 from opsi.logging import get_logger
-from opsi.process import run_command
+from opsi.process import Process, run_command
 from opsi.system.info import is_linux, is_unix
 
 logger = get_logger("opsi")
 
 # Exit code of wimlib-imagex if a path does not exist in the image
 WIMLIB_ERR_PATH_DOES_NOT_EXIST = 49
+
+# Progress line of wimlib-imagex, for example "Extracting file data: 5 MiB of 28 MiB (18%) done"
+_PROGRESS_PERCENT = re.compile(r"\((\d{1,3})%\)")
 
 
 def wim_capture(
@@ -228,3 +233,54 @@ def wim_path_exists(wim_file: Path | str, path: str, *, image: int = 1) -> bool:
 		success_exit_codes=(0, WIMLIB_ERR_PATH_DOES_NOT_EXIST),
 	)
 	return process.exit_code == 0
+
+
+def wim_apply(
+	wim_file: Path | str,
+	target: Path | str,
+	*,
+	image: int = 1,
+	progress_callback: Callable[[int], None] | None = None,
+) -> None:
+	"""
+	Apply an image of a WIM file to a directory or to an unmounted NTFS volume.
+
+	Parameters
+	----------
+	wim_file : Path | str
+		The WIM file.
+
+	target : Path | str
+		The target directory, or the path of an unmounted block device with an NTFS file system.
+
+	image : int, default: 1
+		The 1-based index of the image.
+
+	progress_callback : Callable[[int], None], optional
+		Called with the progress in percent each time it changes while the files are extracted.
+		If the callback raises an exception, the extraction is stopped and the exception is raised.
+
+	Raises
+	------
+	ProcessError : If the file is not a readable WIM file, does not contain the image or extracting fails.
+	"""
+	command = ["wimlib-imagex", "apply", str(wim_file), str(image), str(target)]
+	if not progress_callback:
+		run_command(command, timeout=8 * 3600)
+		return
+
+	last_percent = -1
+	with Process(command=command, timeout=8 * 3600, carriage_return_ends_line=True) as process:
+		try:
+			while True:
+				output = process.read_stdout_text(timeout=1)
+				for match in _PROGRESS_PERCENT.finditer(output):
+					percent = min(int(match.group(1)), 100)
+					if percent != last_percent:
+						last_percent = percent
+						progress_callback(percent)
+				if not output and not process.is_running():
+					break
+		except BaseException:
+			process.stop()
+			raise

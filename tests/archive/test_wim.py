@@ -15,7 +15,16 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
-from opsi.archive.wim import WIMImageInfo, WIMImageWindowsInfo, WIMInfo, wim_capture, wim_info, wim_path_exists, wim_verify
+from opsi.archive.wim import (
+	WIMImageInfo,
+	WIMImageWindowsInfo,
+	WIMInfo,
+	wim_apply,
+	wim_capture,
+	wim_info,
+	wim_path_exists,
+	wim_verify,
+)
 from opsi.process import ProcessError, run_command
 
 WIMLIB_ERROR = ""
@@ -645,6 +654,74 @@ def test_wim_path_exists_uses_image_and_one_file_only() -> None:
 		assert wim_path_exists("install.wim", "/Windows/", image=3) is True
 
 	assert run.call_args.args[0] == ["wimlib-imagex", "dir", "install.wim", "3", "--path=/Windows", "--one-file-only"]
+
+
+@pytest.fixture
+def big_wim(tmp_path: Path) -> Path:
+	source = tmp_path / "source"
+	source.mkdir()
+	(source / "big.bin").write_bytes(os.urandom(24 * 1024 * 1024))
+	wim_file = tmp_path / "big.wim"
+	wim_capture(source, wim_file, image_name="image name", image_description=None)
+	return wim_file
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_wim_apply_extracts_image_to_directory(small_wim: Path, tmp_path: Path, with_callback: bool) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+
+	wim_apply(small_wim, target, progress_callback=(lambda percent: None) if with_callback else None)
+
+	assert (target / "Windows" / "System32" / "ntoskrnl.exe").read_bytes() == (
+		tmp_path / "source" / "Windows" / "System32" / "ntoskrnl.exe"
+	).read_bytes()
+	assert (target / "Users").is_dir()
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_apply_reports_increasing_progress_up_to_100(big_wim: Path, tmp_path: Path) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+	percents: list[int] = []
+
+	wim_apply(big_wim, target, progress_callback=percents.append)
+
+	assert len(percents) > 2
+	assert percents == sorted(set(percents))
+	assert 0 <= percents[0] and percents[-1] == 100
+	assert (target / "big.bin").stat().st_size == 24 * 1024 * 1024
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_wim_apply_raises_for_missing_image_or_file(small_wim: Path, tmp_path: Path, with_callback: bool) -> None:
+	callback = (lambda percent: None) if with_callback else None
+
+	with pytest.raises(ProcessError):
+		wim_apply(small_wim, tmp_path / "target", image=2, progress_callback=callback)
+	with pytest.raises(ProcessError):
+		wim_apply(tmp_path / "missing.wim", tmp_path / "target", progress_callback=callback)
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_apply_stops_and_raises_if_the_callback_fails(big_wim: Path, tmp_path: Path) -> None:
+	target = tmp_path / "target"
+	target.mkdir()
+
+	def callback(percent: int) -> None:
+		raise ValueError("stop")
+
+	with pytest.raises(ValueError, match="stop"):
+		wim_apply(big_wim, target, progress_callback=callback)
+
+
+def test_wim_apply_uses_image_and_target() -> None:
+	with patch("opsi.archive.wim._wim.run_command") as run:
+		wim_apply("install.wim", "/mnt/target", image=3)
+
+	assert run.call_args.args[0] == ["wimlib-imagex", "apply", "install.wim", "3", "/mnt/target"]
 
 
 @pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
