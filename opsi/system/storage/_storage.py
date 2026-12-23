@@ -378,7 +378,7 @@ class StorageDevice:
 		"""
 		self.mount_point = Path(mount_point) if not isinstance(mount_point, Path) else mount_point
 
-	def mount(self, mount_point: Path | str | None = None) -> None:
+	def mount(self, mount_point: Path | str | None = None, *, type: str | None = None, options: str | None = None) -> None:
 		"""
 		Mount the device and create the mount point if it does not exist.
 
@@ -386,6 +386,12 @@ class StorageDevice:
 		----------
 		mount_point : Path | str, optional
 			The mount point. If not given, the mount point set before is used.
+
+		type : str, optional
+			The file system type, for example "ntfs-3g". If not given, mount detects the type.
+
+		options : str, optional
+			Mount options separated by commas, for example "ro".
 
 		Raises
 		------
@@ -397,7 +403,12 @@ class StorageDevice:
 			raise RuntimeError("mount_point not defined")
 		logger.info("Mounting device '%s' to '%s'", self.dev, self.mount_point)
 		self.mount_point.mkdir(parents=True, exist_ok=True)
-		_run_command(["mount", self.dev, str(self.mount_point)])
+		command = ["mount"]
+		if type:
+			command += ["-t", type]
+		if options:
+			command += ["-o", options]
+		_run_command([*command, self.dev, str(self.mount_point)])
 
 	def umount(self) -> None:
 		"""

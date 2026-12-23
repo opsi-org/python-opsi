@@ -252,6 +252,27 @@ def test_mount_and_umount_run_commands_and_create_mount_point(tmp_path: Path, fa
 	assert fake_commands.commands == [["mount", "/dev/testdisk1", str(mount_point)], ["umount", str(mount_point)]]
 
 
+@pytest.mark.parametrize(
+	("kwargs", "expected"),
+	[
+		({"type": "ntfs-3g"}, ["mount", "-t", "ntfs-3g"]),
+		({"options": "ro"}, ["mount", "-o", "ro"]),
+		({"type": "ntfs-3g", "options": "ro,noatime"}, ["mount", "-t", "ntfs-3g", "-o", "ro,noatime"]),
+		({"type": None, "options": ""}, ["mount"]),
+	],
+)
+def test_mount_passes_file_system_type_and_options(
+	tmp_path: Path, fake_commands: CommandRecorder, kwargs: dict[str, str | None], expected: list[str]
+) -> None:
+	device = StorageDevice("/dev/testdisk1", load_info=False)
+	mount_point = tmp_path / "mnt"
+
+	device.mount(mount_point, **kwargs)
+
+	assert fake_commands.commands == [[*expected, "/dev/testdisk1", str(mount_point)]]
+	assert device.mount_point == mount_point
+
+
 def test_mount_point_and_windows_drive_are_required_for_paths() -> None:
 	device = StorageDevice("/dev/testdisk1", load_info=False)
 
