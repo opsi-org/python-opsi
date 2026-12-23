@@ -19,6 +19,9 @@ from opsi.system.info import is_linux, is_unix
 
 logger = get_logger("opsi")
 
+# Exit code of wimlib-imagex if a path does not exist in the image
+WIMLIB_ERR_PATH_DOES_NOT_EXIST = 49
+
 
 def wim_capture(
 	source: Path | str,
@@ -176,3 +179,52 @@ def wim_info(wim_file: Path | str) -> WIMInfo:
 			data["windows_info"] = WIMImageWindowsInfo(**windows_info)
 		info_data["images"].append(WIMImageInfo(**data))
 	return WIMInfo(**info_data)
+
+
+def wim_verify(wim_file: Path | str) -> None:
+	"""
+	Verify the integrity of a WIM file.
+
+	The whole file is read, which takes some time for large files.
+
+	Parameters
+	----------
+	wim_file : Path | str
+		The WIM file.
+
+	Raises
+	------
+	ProcessError : If the file is not a readable WIM file or if it is damaged.
+	"""
+	run_command(["wimlib-imagex", "verify", str(wim_file)], timeout=8 * 3600)
+
+
+def wim_path_exists(wim_file: Path | str, path: str, *, image: int = 1) -> bool:
+	"""
+	Check if a file or directory exists in an image of a WIM file.
+
+	Parameters
+	----------
+	wim_file : Path | str
+		The WIM file.
+
+	path : str
+		Path inside the image, for example "Windows/System32/config/SYSTEM".
+
+	image : int, default: 1
+		The 1-based index of the image.
+
+	Returns
+	-------
+	bool : True if the path exists in the image.
+
+	Raises
+	------
+	ProcessError : If the file is not a readable WIM file or does not contain the image.
+	"""
+	process = run_command(
+		["wimlib-imagex", "dir", str(wim_file), str(image), f"--path=/{path.strip('/')}", "--one-file-only"],
+		timeout=120,
+		success_exit_codes=(0, WIMLIB_ERR_PATH_DOES_NOT_EXIST),
+	)
+	return process.exit_code == 0

@@ -7,6 +7,7 @@
 test_package_wim
 """
 
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -14,7 +15,7 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
-from opsi.archive.wim import WIMImageInfo, WIMImageWindowsInfo, WIMInfo, wim_capture, wim_info
+from opsi.archive.wim import WIMImageInfo, WIMImageWindowsInfo, WIMInfo, wim_capture, wim_info, wim_path_exists, wim_verify
 from opsi.process import ProcessError, run_command
 
 WIMLIB_ERROR = ""
@@ -572,6 +573,78 @@ def test_wim_info() -> None:
 			assert image.windows_info.edition_id == "WindowsPE"
 			assert image.windows_info.installation_type == "WindowsPE"
 			assert image.windows_info.product_type == "WinNT"
+
+
+@pytest.fixture
+def small_wim(tmp_path: Path) -> Path:
+	source = tmp_path / "source"
+	(source / "Windows" / "System32").mkdir(parents=True)
+	(source / "Windows" / "System32" / "ntoskrnl.exe").write_bytes(os.urandom(64 * 1024))
+	(source / "Users").mkdir()
+	wim_file = tmp_path / "small.wim"
+	wim_capture(source, wim_file, image_name="image name", image_description=None)
+	return wim_file
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_verify_accepts_intact_file(small_wim: Path) -> None:
+	wim_verify(small_wim)
+	wim_verify(str(small_wim))
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_verify_raises_for_damaged_file(small_wim: Path) -> None:
+	data = bytearray(small_wim.read_bytes())
+	# The file data is stored uncompressed right after the 208 byte header, random data does not compress
+	data[4096] ^= 0xFF
+	small_wim.write_bytes(data)
+
+	with pytest.raises(ProcessError):
+		wim_verify(small_wim)
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_verify_raises_for_file_that_is_not_a_wim(tmp_path: Path) -> None:
+	not_a_wim = tmp_path / "not.wim"
+	not_a_wim.write_text("opsi")
+
+	with pytest.raises(ProcessError):
+		wim_verify(not_a_wim)
+	with pytest.raises(ProcessError):
+		wim_verify(tmp_path / "missing.wim")
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+@pytest.mark.parametrize(
+	("path", "expected"),
+	[
+		("Windows/System32/ntoskrnl.exe", True),
+		("/Windows/System32/ntoskrnl.exe", True),
+		("Windows/System32", True),
+		("Users", True),
+		("Windows/System32/missing.exe", False),
+		("ProgramData", False),
+	],
+)
+def test_wim_path_exists(small_wim: Path, path: str, expected: bool) -> None:
+	assert wim_path_exists(small_wim, path) is expected
+
+
+@pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
+def test_wim_path_exists_raises_for_unusable_input(small_wim: Path, tmp_path: Path) -> None:
+	with pytest.raises(ProcessError):
+		wim_path_exists(small_wim, "Users", image=2)
+	with pytest.raises(ProcessError):
+		wim_path_exists(tmp_path / "missing.wim", "Users")
+
+
+def test_wim_path_exists_uses_image_and_one_file_only() -> None:
+	with patch("opsi.archive.wim._wim.run_command") as run:
+		run.return_value.exit_code = 0
+
+		assert wim_path_exists("install.wim", "/Windows/", image=3) is True
+
+	assert run.call_args.args[0] == ["wimlib-imagex", "dir", "install.wim", "3", "--path=/Windows", "--one-file-only"]
 
 
 @pytest.mark.skipif(bool(WIMLIB_ERROR), reason=WIMLIB_ERROR)
