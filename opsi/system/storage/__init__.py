@@ -4,6 +4,7 @@
 # License: AGPL-3.0-only
 
 from opsi.system.storage._storage import (
+	FileSystemType,
 	GPTPartition,
 	GPTPartitionTable,
 	MBRPartition,
@@ -16,6 +17,7 @@ from opsi.system.storage._storage import (
 )
 
 __all__ = [
+	"FileSystemType",
 	"GPTPartition",
 	"GPTPartitionTable",
 	"MBRPartition",
